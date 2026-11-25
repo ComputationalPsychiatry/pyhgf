@@ -78,7 +78,11 @@ def learning_weights_vectorised(
       interior belief shifts by (routed error) / posterior precision, so
       weighting by that same posterior precision cancels the division and
       reproduces the backpropagated gradient node for node at *any* precision
-      setting.
+      setting. A hidden layer with a covariance matrix (``layer_covariance`` of
+      :class:`pyhgf.model.DeepNetwork`) moves by its posterior covariance times the
+      routed error, which no precision per node undoes: :math:`\delta\,\pi_a` would
+      mix the errors of the units of the layer. The factor is then the routed error
+      itself, which the update sweep stores in the state (``routed_error``).
     - ``"synaptic_uncertainty"`` charges the process noise between the weight and
       its child on top, :math:`\delta\,\pi_a / (1 + \Omega_a \xi_a)`, so the
       gradient and the increment become the two derivatives of one energy.
@@ -233,7 +237,10 @@ def learning_weights_vectorised(
     # -lr * grad).
     u = child_state.mean - child_state.expected_mean
     if kind != "standard" and child_kind != "binary":
-        u = u * child_state.precision  # posterior precision
+        if child_state.routed_error is None:
+            u = u * child_state.precision  # posterior precision
+        else:
+            u = child_state.routed_error
         if kind == "synaptic_uncertainty":
             u = u * softening
     u = -jnp.where(jnp.isfinite(u), u, 0.0)

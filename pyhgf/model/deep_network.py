@@ -69,7 +69,10 @@ _LAYER_PARAM_DEFAULTS: dict[str, float] = {
 }
 
 # Names of fields that can be overridden per layer (eqx.Modules expose dataclass fields).
-_LAYER_STATE_FIELDS: frozenset[str] = frozenset(LayerState.__dataclass_fields__.keys())
+# These two are not overridable: the update sweep of ``layer_covariance`` writes them.
+_LAYER_STATE_FIELDS: frozenset[str] = frozenset(
+    LayerState.__dataclass_fields__.keys()
+) - {"conditional_precision", "routed_error"}
 # ``prior_precision`` is not overridable: it is set from the layer's ``precision``.
 _LAYER_PARAM_FIELDS: frozenset[str] = frozenset(
     LayerParams.__dataclass_fields__.keys()
@@ -196,6 +199,7 @@ class DeepNetwork:
         tonic_volatility: bool = False,
         mean_field_updates: bool = False,
         carry_precision: bool = True,
+        layer_covariance: bool = False,
         coupling_moments: str = "taylor",
     ):
         r"""Initialise a VectorisedDeepNetwork.
@@ -291,6 +295,29 @@ class DeepNetwork:
             across samples for a volatility parent to modulate, so
             ``volatility_parent`` defaults to ``False`` and passing ``True`` raises
             a ``ValueError``.
+        layer_covariance :
+            Whether each layer carries a covariance matrix within a sample. With
+            ``False`` (the default) the relaxed updates treat the units of a layer
+            as independent. With ``True`` the predicted covariance of a layer is
+            :math:`\bar{P}_a^{-1} + J \hat{\Sigma}_b J^\top`, with
+            :math:`J = W \operatorname{diag}(g'(\hat{\mu}_b))` and
+            :math:`\hat{\Sigma}_b` the predicted covariance of the layer above, and
+            the update sends an evidence matrix bottom up, so that every layer's
+            posterior accounts for the correlations between its units (see
+            :mod:`pyhgf.updates.vectorised.volatile.covariance`). For linear
+            layers this is exact Gaussian inference within a sample. Each layer's
+            expected and posterior precisions are one over the diagonal of these
+            covariances. Between samples a layer carries no covariance, only the
+            posterior precision of each unit given the states of its value parents.
+            The weights that predict a hidden layer are learned from the error message
+            each of its units received, as without the covariance.
+            It requires ``feedforward_uncertainty=True``, ``predict_precision=True``,
+            ``update_input_layer=False``, ``coupling_moments="taylor"`` and volatile
+            layers only, the observed layer included; any other setting raises a
+            ``ValueError``. It does not support layer stacks, and is available for
+            online learning (:meth:`fit`, :meth:`update`) only. Each sample costs three
+            QR decompositions and one singular value decomposition per hidden layer, of
+            matrices the size of the layer.
         coupling_moments :
             How the relaxed updates take the uncertainty of a value parent :math:`b`
             through a non-linear coupling function :math:`g`. With ``"taylor"``
@@ -328,6 +355,28 @@ class DeepNetwork:
             requires ``feedforward_uncertainty=True`` and ``predict_precision=True``.
         """
         check_coupling_moments(coupling_moments, mean_field_updates)
+        if layer_covariance and not feedforward_uncertainty:
+            raise ValueError(
+                "layer_covariance=True requires feedforward_uncertainty=True: the "
+                "covariance of a layer is the uncertainty its parents propagate."
+            )
+        if layer_covariance and update_input_layer:
+            raise ValueError(
+                "layer_covariance=True requires update_input_layer=False: the top "
+                "layer keeps its prior."
+            )
+        if layer_covariance and not predict_precision:
+            raise ValueError(
+                "layer_covariance=True requires predict_precision=True: the covariance "
+                "of a layer is part of its predicted precision, which "
+                "predict_precision=False holds at the prior."
+            )
+        if layer_covariance and coupling_moments != "taylor":
+            raise ValueError(
+                "layer_covariance=True requires coupling_moments='taylor': the "
+                "covariance of a layer is propagated through the derivative of the "
+                "coupling function at the expected means."
+            )
         if mean_field_updates and feedforward_uncertainty:
             raise ValueError(
                 "mean_field_updates=True is incompatible with "
@@ -346,6 +395,7 @@ class DeepNetwork:
         self.tonic_volatility = bool(tonic_volatility)
         self.mean_field_updates = bool(mean_field_updates)
         self.carry_precision = bool(carry_precision)
+        self.layer_covariance = bool(layer_covariance)
         # Set by :meth:`update`: the state holds this sample's posterior, which
         # becomes the carried precision at the next sweep (see :meth:`_carry`).
         self._carry_pending = False
@@ -700,7 +750,8 @@ class DeepNetwork:
         Raises
         ------
         ValueError
-            If *kind* is not a recognised node type, if a key in *kwargs* does not match
+            If *kind* is not a recognised node type, if it is not ``"volatile"`` in a
+            network with ``layer_covariance=True``, if a key in *kwargs* does not match
             a ``LayerState`` or ``LayerParams`` field, if *fully_connected* is False
             with ``add_constant_input=True``, or if *fully_connected* is False and this
             layer's size differs from the preceding child layer.
@@ -718,6 +769,12 @@ class DeepNetwork:
         if kind not in valid_kinds:
             raise ValueError(
                 f"Invalid layer kind '{kind}'. Choose from {sorted(valid_kinds)}."
+            )
+        if self.layer_covariance and kind != "volatile":
+            raise ValueError(
+                "layer_covariance=True requires every layer to be volatile, not "
+                f"{kind!r}: the covariance of a layer is that of a Gaussian belief "
+                "predicted by its value parents."
             )
 
         # Continuous layers form their own network type: the sweeps, the edge
@@ -1051,6 +1108,14 @@ class DeepNetwork:
             }
             if state_overrides:
                 state = dataclasses.replace(state, **state_overrides)
+            if self.layer_covariance and 0 < i < len(self.layer_sizes) - 1:
+                # The update sweep writes these fields on the hidden layers. They are
+                # allocated here since a scan over samples keeps the state's structure.
+                state = dataclasses.replace(
+                    state,
+                    conditional_precision=state.precision,
+                    routed_error=jnp.zeros(size),
+                )
 
             # Per-layer params with overrides
             param_kwargs = dict(_LAYER_PARAM_DEFAULTS)
@@ -1121,6 +1186,7 @@ class DeepNetwork:
             feedforward_uncertainty=self.feedforward_uncertainty,
             carry_precision=self.carry_precision,
             mean_field_updates=self.mean_field_updates,
+            layer_covariance=self.layer_covariance,
             coupling_moments=self.coupling_moments,
         )
 
