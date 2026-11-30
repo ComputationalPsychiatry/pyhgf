@@ -5,6 +5,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import optax
+import pytest
 from jax import random
 
 from pyhgf.model import (
@@ -131,6 +132,39 @@ def test_fused_trust_region_scale_multiplies_the_kronecker_bound():
         scaled[:, :-1] - start
     )
     np.testing.assert_array_equal(run(1e-4, scale=0.0)[:, :-1], start)
+
+
+def test_fused_kronecker_part_learns_with_its_default_settings():
+    """A Kronecker part with its default settings steps the precision-weighted gradient.
+
+    Batch learning accepts the precision-weighted gradient only, so it is the default
+    there, and the default part moves the weights as a part that names it does. A part
+    that names the variational gradient, which needs online learning, is refused when it
+    is built.
+    """
+    rng = np.random.default_rng(4)
+    k1, k2 = random.split(random.key(5))
+    fc1 = eqx.nn.Linear(6, 12, key=k1)
+    fc2 = eqx.nn.Linear(12, 6, key=k2)
+    x = jnp.asarray(rng.normal(size=(5, 6)))
+    y = jnp.asarray(rng.normal(size=(5, 6)))
+
+    def build(learning_kwargs=None):
+        return DeepNetworkAdapter(
+            from_feedforward(fc1, fc2, leaf_kwargs=_PARITY_LEAF, layer_kwargs=_PARITY),
+            learning_kind="kronecker",
+            learning_kwargs=learning_kwargs,
+        )
+
+    weights = []
+    for part in (build(), build({"gradient": "precision_weighted"})):
+        fused = FusedPipeline(part)
+        fused.step(x, y)
+        weights.append(np.asarray(fused.state[0].layers[1].weights_mean))
+    np.testing.assert_allclose(weights[0], weights[1], rtol=1e-6)
+    assert not np.allclose(weights[0][:, :-1], np.asarray(fc2.weight))
+    with pytest.raises(NotImplementedError, match="online learning"):
+        build({"gradient": "variational"})
 
 
 def test_fused_precisions_carry_across_steps():

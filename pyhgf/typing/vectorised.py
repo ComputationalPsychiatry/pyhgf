@@ -311,6 +311,13 @@ class Layer(eqx.Module):
         ``learning_kind="kronecker"`` with an ``anchor`` above zero, each learning
         step combines it with the batch and pulls the weights toward it (see
         :func:`pyhgf.updates.vectorised.learning.kronecker.kronecker_slow_mean_update`).
+    weights_prior_precision :
+        Prior precision of every incoming weight under ``learning_kind="kalman"``, a
+        scalar, or ``None`` (default) when no Kalman weight belief is installed. The
+        belief then holds its precision in ``weights_output_factor`` and
+        ``weights_input_factor``, and each learning step forgets a part of it
+        towards this precision for every weight (see
+        :func:`pyhgf.updates.vectorised.learning.kalman.resolve_kalman_settings`).
     """
 
     state: LayerState
@@ -332,6 +339,7 @@ class Layer(eqx.Module):
     weights_input_factor: Optional[Array] = None
     weights_factor_mass: Optional[Array] = None
     weights_anchor_mean: Optional[Array] = None
+    weights_prior_precision: Optional[Array] = None
 
 
 class LayerStack(eqx.Module):

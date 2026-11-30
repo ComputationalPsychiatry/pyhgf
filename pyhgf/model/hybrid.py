@@ -302,15 +302,18 @@ class DeepNetworkAdapter(PCModule):
         settings come from ``learning_kwargs`` and whose step size is each
         weight's own belief variance, so ``optimiser`` is then unused.
         ``"kronecker"`` selects the Kronecker-factored weight belief, which also
-        takes its own step; in batch learning its ``gradient`` setting has to be
-        ``"precision_weighted"`` (see
-        :meth:`~pyhgf.model.DeepNetwork.batch_update`).
+        takes its own step; its ``gradient`` setting defaults to, and has to be,
+        ``"precision_weighted"``, the only gradient of batch learning (see
+        :meth:`~pyhgf.model.DeepNetwork.batch_update`). ``"kalman"`` selects the
+        Kalman weight belief, which takes its own step and has no step size.
     learning_kwargs :
         Settings of the learning rule, used by
         ``learning_kind="synaptic_uncertainty"`` (see
-        :func:`pyhgf.updates.vectorised.learning.synaptic_uncertainty.resolve_synaptic_uncertainty_settings`)
-        and ``learning_kind="kronecker"`` (see
-        :func:`pyhgf.updates.vectorised.learning.kronecker.resolve_kronecker_settings`).
+        :func:`pyhgf.updates.vectorised.learning.synaptic_uncertainty.resolve_synaptic_uncertainty_settings`),
+        ``learning_kind="kronecker"`` (see
+        :func:`pyhgf.updates.vectorised.learning.kronecker.resolve_kronecker_settings`)
+        and ``learning_kind="kalman"`` (see
+        :func:`pyhgf.updates.vectorised.learning.kalman.resolve_kalman_settings`).
     update_precisions :
         Whether the precision state adapts across batches (see
         :meth:`~pyhgf.model.DeepNetwork.batch_update`). Defaults to False, the
@@ -350,7 +353,7 @@ class DeepNetworkAdapter(PCModule):
         # The rule is resolved once here rather than per step: the settings are
         # static, and the executor stages one compiled program per part.
         self.gradient_kind, self.belief_settings = net._resolve_learning(
-            learning_kind, learning_kwargs
+            learning_kind, learning_kwargs, batch=True
         )
 
     def init_state(self) -> tuple:

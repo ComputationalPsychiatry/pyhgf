@@ -62,7 +62,8 @@ class _Core(NamedTuple):
     walk needs; ``backward(state, cache, error, trust_region_scale)`` returns the
     error at the tree's input, the advanced state, and a tuple of per-part report
     entries (see :func:`step_report`), multiplying the trust region of every part
-    stepped by the Kronecker-factored weight belief by ``trust_region_scale``. All are
+    stepped by the Kronecker-factored or the Kalman weight belief by
+    ``trust_region_scale``. All are
     pure: the recursion over the tree happens while tracing, staging one graph.
     ``write_back(state)`` copies a state pytree onto the part objects the core was built
     from.
@@ -486,8 +487,8 @@ class FusedPipeline:
         ``"active"`` (default) divides by the number of rows carrying a non-zero error;
         ``"rows"`` divides by the row count.
     trust_region_scale_fn :
-        How the trust region of every part stepped by the Kronecker-factored weight
-        belief is scaled at each step, ``(output, target) -> scalar``, from the tree's
+        How the trust region of every part stepped by the Kronecker-factored or the
+        Kalman weight belief is scaled at each step, ``(output, target) -> scalar``, from the tree's
         output before the step and the training target. The bound :math:`\kappa` of each
         such part (see
         :func:`~pyhgf.updates.vectorised.learning.kronecker.resolve_kronecker_settings`) is

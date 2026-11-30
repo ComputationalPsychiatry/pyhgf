@@ -24,6 +24,7 @@ from pyhgf.updates.vectorised.elements import _EPS, _child_view, _sweeps_reach_t
 from pyhgf.updates.vectorised.learning.backprop import BACKPROP_KIND
 from pyhgf.updates.vectorised.learning.variational import (
     VARIATIONAL_KIND,
+    factorised_posterior_precisions,
     relaxed_effective_precision,
 )
 
@@ -34,8 +35,9 @@ KRONECKER_KIND: str = "kronecker"
 #: The gradients the Kronecker-factored weight belief can descend.
 KRONECKER_GRADIENTS: tuple = (VARIATIONAL_KIND, "precision_weighted", BACKPROP_KIND)
 
-#: Settings of the Kronecker-factored weight belief and their defaults, as
-#: ``learning_kwargs`` accepts them (see :func:`resolve_kronecker_settings`).
+#: Settings of the Kronecker-factored weight belief and their defaults in online
+#: learning, as ``learning_kwargs`` accepts them (see :func:`resolve_kronecker_settings`,
+#: which also gives the default ``gradient`` of batch learning).
 KRONECKER_DEFAULTS: dict = {
     "learning_rate": 0.03,
     "memory": 100.0,
@@ -67,6 +69,7 @@ class KroneckerSettings(NamedTuple):
 
 def resolve_kronecker_settings(
     learning_kwargs: Optional[dict] = None,
+    batch: bool = False,
 ) -> KroneckerSettings:
     r"""Validate the Kronecker-factored weight belief's settings and fill in defaults.
 
@@ -89,7 +92,9 @@ def resolve_kronecker_settings(
 
     with :math:`\bar{g} = (g(\mu_b), 1)` the coupled parent activation and the
     constant input, :math:`G = \operatorname{diag}(g'(\mu_b))`, and :math:`\Sigma_b =
-    \operatorname{diag}(1 / \pi_b)` the posterior covariance of the parent layer.
+    \operatorname{diag}(1 / \pi_b)` the posterior covariance of the parent layer under
+    a belief that factorises over its units, with the precisions :math:`\pi_b` of
+    :func:`~pyhgf.updates.vectorised.learning.variational.factorised_posterior_precisions`.
     :math:`M_a = \operatorname{diag}(s_a)` is the precision the observations give the
     prediction of layer :math:`a`, with :math:`s_a` the relaxed effective precision
     (:func:`~pyhgf.updates.vectorised.learning.variational.relaxed_effective_precision`).
@@ -213,9 +218,10 @@ def resolve_kronecker_settings(
             factors. Positive.
         ``gradient``
             The descent gradient the step preconditions, one of
-            :data:`KRONECKER_GRADIENTS`: ``"variational"`` (default; see
+            :data:`KRONECKER_GRADIENTS`: ``"variational"`` (default in online
+            learning; see
             :func:`~pyhgf.updates.vectorised.learning.variational.vectorised_variational_gradient`),
-            ``"precision_weighted"`` (see
+            ``"precision_weighted"`` (default in batch learning; see
             :func:`~pyhgf.updates.vectorised.learning.factors.learning_weights_vectorised`),
             or ``"backprop"``, the gradient, by automatic differentiation, of the
             precision-weighted squared error of the network's forward pass, which
@@ -233,6 +239,14 @@ def resolve_kronecker_settings(
         ``anchor_prior``
             :math:`m_0`, the evidence the initial weights count for in the slow
             mean, in batches. Zero (default) or positive.
+    batch :
+        Whether the settings are for batch learning
+        (:meth:`~pyhgf.model.DeepNetwork.batch_update` and
+        :class:`~pyhgf.model.hybrid.DeepNetworkAdapter`) rather than online learning
+        (:meth:`~pyhgf.model.DeepNetwork.fit`, default). Batch learning contracts the
+        gradient over the batch from two vectors per sample, which only
+        ``"precision_weighted"`` provides, so it is then the default ``gradient``
+        and the only one accepted.
 
     Returns
     -------
@@ -246,6 +260,9 @@ def resolve_kronecker_settings(
         ``bias_correction``, a positive quantity is not positive, ``gradient`` is
         not one of :data:`KRONECKER_GRADIENTS`, or ``anchor`` is outside 0 to 1 or
         positive without ``bias_correction``.
+    NotImplementedError
+        If ``batch`` is true and ``gradient`` is ``"variational"`` or
+        ``"backprop"``.
 
     References
     ----------
@@ -264,6 +281,8 @@ def resolve_kronecker_settings(
        circuits. arXiv:2611.16666
     """
     settings = dict(KRONECKER_DEFAULTS)
+    if batch:
+        settings["gradient"] = "precision_weighted"
     given = dict(learning_kwargs or {})
     unknown = sorted(set(given) - set(KRONECKER_DEFAULTS))
     if unknown:
@@ -294,6 +313,13 @@ def resolve_kronecker_settings(
     if gradient not in KRONECKER_GRADIENTS:
         raise ValueError(
             f"gradient must be one of {KRONECKER_GRADIENTS}, got {gradient!r}."
+        )
+    if batch and gradient != "precision_weighted":
+        raise NotImplementedError(
+            f"The {gradient!r} gradient is available in online learning (fit) only: "
+            "it is not a product of two per-sample vectors, which is what the batch "
+            "average contracts. Batch learning with learning_kind='kronecker' uses "
+            "the 'precision_weighted' gradient, its default there."
         )
     anchor = float(settings["anchor"])
     if not 0.0 <= anchor <= 1.0:
@@ -588,7 +614,10 @@ def kronecker_increment_vectors(network: VectorisedNetwork) -> tuple:
 
     :math:`h = g(\mu_b)` is the coupled parent activation at the posterior means and
     :math:`v = g'(\mu_b)^2 / \pi_b` the posterior variance it carries, both padded
-    with the constant input (variance zero) when the weights carry a bias. The top
+    with the constant input (variance zero) when the weights carry a bias.
+    :math:`\pi_b` is the precision of the parent under a belief that factorises over
+    the units of its layer
+    (:func:`~pyhgf.updates.vectorised.learning.variational.factorised_posterior_precisions`). The top
     element is clamped to the predictors, so its variance is zero unless the sweeps
     update it (``update_input_layer`` with a volatile top layer). Non-finite entries
     are set to zero.
@@ -624,6 +653,7 @@ def kronecker_increment_vectors(network: VectorisedNetwork) -> tuple:
         )
     top = len(elements) - 1
     top_known = not _sweeps_reach_top(network)
+    precisions = factorised_posterior_precisions(network)
 
     def finite(a):
         return None if a is None else jnp.where(jnp.isfinite(a), a, 0.0)
@@ -648,7 +678,7 @@ def kronecker_increment_vectors(network: VectorisedNetwork) -> tuple:
             v = jnp.zeros_like(h)
         else:
             slope = jax.vmap(jax.grad(parent.coupling_fn))(mean)
-            v = slope**2 / jnp.maximum(parent.state.precision, _EPS)
+            v = slope**2 / jnp.maximum(precisions[i], _EPS)
         if parent.add_constant_input:
             h = jnp.append(h, 1.0)
             v = jnp.append(v, 0.0)
@@ -724,9 +754,9 @@ def vectorised_kronecker_update(
     Raises
     ------
     ValueError
-        If an element holding weights carries no factors, or no slow mean under an
-        ``anchor`` above zero. :meth:`~pyhgf.model.DeepNetwork.install_kronecker_belief`
-        installs both.
+        If an element holding weights carries no factors, or, under an ``anchor``
+        above zero, no slow mean or no ``weights_factor_mass``.
+        :meth:`~pyhgf.model.DeepNetwork.install_kronecker_belief` installs them.
     NotImplementedError
         If an element holding weights is one-to-one (``fully_connected=False``).
     """
@@ -791,9 +821,10 @@ def vectorised_kronecker_update(
         if settings.anchor > 0:
             if elem.weights_anchor_mean is None or mass is None:
                 raise ValueError(
-                    f"layers[{i}] has no slow mean for anchor={settings.anchor}. "
-                    "Install it with install_kronecker_belief(bias_correction=True, "
-                    "anchor=True), or let learning_kind='kronecker' install it."
+                    f"layers[{i}] needs a slow mean and bias-corrected factors for "
+                    f"anchor={settings.anchor}. Install them with "
+                    "install_kronecker_belief(bias_correction=True, anchor=True), or "
+                    "let learning_kind='kronecker' install them."
                 )
             slow = kronecker_slow_mean_update(
                 elem.weights_anchor_mean,

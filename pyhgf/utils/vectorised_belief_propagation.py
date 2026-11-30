@@ -40,6 +40,7 @@ from pyhgf.updates.vectorised.continuous import (
 )
 from pyhgf.updates.vectorised.elements import (
     _child_view,
+    _integrates_other_parents,
     _stack_slice,
     _sweeps_reach_top,
     _volatile_coupling_moments,
@@ -56,6 +57,11 @@ from pyhgf.updates.vectorised.learning.factors import (
     _importance_pair,
     _weight_quantities,
 )
+from pyhgf.updates.vectorised.learning.kalman import (
+    KalmanSettings,
+    kalman_increment_vectors,
+    vectorised_kalman_update,
+)
 from pyhgf.updates.vectorised.learning.kronecker import (
     KroneckerSettings,
     kronecker_increment_vectors,
@@ -68,6 +74,7 @@ from pyhgf.updates.vectorised.learning.synaptic_uncertainty import (
 )
 from pyhgf.updates.vectorised.learning.variational import (
     VARIATIONAL_KIND,
+    factorised_posterior_precisions,
     vectorised_variational_gradient,
 )
 from pyhgf.updates.vectorised.volatile import (
@@ -82,7 +89,7 @@ from pyhgf.updates.vectorised.volatile.posterior import _value_messages
 #: The settings of a weight belief that takes the weight step in place of an optimiser:
 #: the weight-belief rule of ``"synaptic_uncertainty"`` or the Kronecker-factored
 #: weight belief of ``"kronecker"``.
-BeliefSettings = Union[SynapticUncertaintySettings, KroneckerSettings]
+BeliefSettings = Union[SynapticUncertaintySettings, KroneckerSettings, KalmanSettings]
 
 # ---------------------------------------------------------------------------
 # Top-down prediction
@@ -305,28 +312,6 @@ def _leaf_pe(
 # ---------------------------------------------------------------------------
 # Bottom-up posterior update + prediction error
 # ---------------------------------------------------------------------------
-
-
-def _integrates_other_parents(
-    child_kind: str, feedforward_uncertainty: bool, predict_precision: bool
-) -> bool:
-    r"""Whether a parent's update integrates the other parents of its child.
-
-    The posterior-step relaxation conditions a Gaussian child :math:`a` on the updated
-    parent :math:`b` alone, with the other parents of :math:`a` integrated over their
-    predicted beliefs (:math:`\bar{\pi}_{a|b}`), when the prediction step integrates
-    them too: with ``feedforward_uncertainty`` and ``predict_precision``, the
-    condition under which the predicted precision of a child carries the variance of
-    its value parents (see :func:`_volatile_coupling_moments`). Otherwise the
-    prediction step treats the parents as known, and so does the posterior step
-    (:math:`\bar{\pi}_a`). Binary and categorical children keep their canonical
-    factors.
-    """
-    return (
-        feedforward_uncertainty
-        and predict_precision
-        and child_kind in ("volatile", "continuous")
-    )
 
 
 def _posterior_pe_layer(
@@ -1102,15 +1087,31 @@ def _learn_sweep(
     (:func:`~pyhgf.updates.vectorised.learning.variational.vectorised_variational_gradient`
     at the posterior the update sweep left) or ``"backprop"`` (the gradient of the
     precision-weighted squared error of the forward pass, see
-    :mod:`~pyhgf.updates.vectorised.learning.backprop`). Either belief returns the
-    optimiser state unchanged, since it carries none.
+    :mod:`~pyhgf.updates.vectorised.learning.backprop`). With
+    :class:`~pyhgf.updates.vectorised.learning.kalman.KalmanSettings` the Kalman
+    weight belief runs
+    (:func:`~pyhgf.updates.vectorised.learning.kalman.vectorised_kalman_update`),
+    with the sample as a batch of one; it reads its own gradient from the layers and
+    ``learning_kind`` is not used. Every belief returns the optimiser state
+    unchanged, since it carries none.
     """
+    if isinstance(belief_settings, KalmanSettings):
+        vectors = jax.tree_util.tree_map(
+            lambda a: a[None],
+            kalman_increment_vectors(network, belief_settings.curvature),
+        )
+        one = jnp.ones((1,))
+        return vectorised_kalman_update(
+            network, belief_settings, vectors, one, one
+        ), opt_state
     if isinstance(belief_settings, KroneckerSettings):
         elements = network.layers
         if learning_kind == VARIATIONAL_KIND:
+            precisions = factorised_posterior_precisions(network)
             variational: list = [None]
-            for parent, child in zip(elements[1:], elements[:-1]):
-                child_state, _, child_is_input_layer = _child_view(child)
+            for i in range(1, len(elements)):
+                parent = elements[i]
+                child_state, _, child_is_input_layer = _child_view(elements[i - 1])
                 variational.append(
                     vectorised_variational_gradient(
                         parent_state=parent.state,
@@ -1120,6 +1121,7 @@ def _learn_sweep(
                         parent_has_constant=parent.add_constant_input,
                         child_is_input_layer=child_is_input_layer,
                         mean_field_updates=network.mean_field_updates,
+                        parent_precision=precisions[i],
                     )
                 )
             grads: tuple = tuple(variational)
@@ -1461,7 +1463,11 @@ def _batch_step(
         a non-zero prediction error, weighted by ``sample_weight`` where it is given: a
         sample with no error moves no weight, so its activations are no part of the
         curvature the step divides by. A batch with no active sample leaves both
-        factors unchanged.
+        factors unchanged. Under the Kalman weight belief (see
+        :func:`pyhgf.updates.vectorised.learning.kalman.resolve_kalman_settings`)
+        every active sample is one observation: it adds its precision to the belief,
+        the gradient is the mean of the batch times the number of active samples,
+        and ``learning_kind`` is not used.
     weight_reuse :
         How many times each weight matrix is applied per sample, default ``1.0``
         (once, the ordinary case).
@@ -1492,9 +1498,12 @@ def _batch_step(
     trust_region_scale :
         Multiplies the trust region :math:`\kappa` of the Kronecker-factored weight
         belief for this step (see
-        :func:`~pyhgf.updates.vectorised.learning.kronecker.kronecker_step_scale`).
+        :func:`~pyhgf.updates.vectorised.learning.kronecker.kronecker_step_scale`),
+        or that of the Kalman weight belief when it has one (see
+        :func:`~pyhgf.updates.vectorised.learning.kalman.vectorised_kalman_update`).
         Default ``1.0``; ignored unless ``belief_settings`` are
-        :class:`~pyhgf.updates.vectorised.learning.kronecker.KroneckerSettings`.
+        :class:`~pyhgf.updates.vectorised.learning.kronecker.KroneckerSettings` or
+        :class:`~pyhgf.updates.vectorised.learning.kalman.KalmanSettings`.
 
     Returns
     -------
@@ -1517,6 +1526,7 @@ def _batch_step(
             "learning_kwargs={'gradient': 'precision_weighted'} for batch learning."
         )
     learns = optimiser is not None or belief_settings is not None
+    kalman = isinstance(belief_settings, KalmanSettings)
 
     # Each sample contributes only its two gradient factors (small vectors);
     # the batch-mean gradient is then one contraction per weight matrix. This
@@ -1527,15 +1537,20 @@ def _batch_step(
     def finish_sample(swept: VectorisedNetwork, yi):
         updated = _update_sweep(swept, yi, time_step=time_step)
         factors = None
-        if learns:
+        if learns and not kalman:
             factors = _weight_quantities(updated, learning_kind)
         kronecker = None
-        if isinstance(belief_settings, KroneckerSettings):
+        if isinstance(belief_settings, (KroneckerSettings, KalmanSettings)):
             observed = updated.layers[0].state
             active = jnp.any(observed.mean != observed.expected_mean).astype(
                 observed.mean.dtype
             )
-            kronecker = (kronecker_increment_vectors(updated), active)
+            kronecker = (
+                kalman_increment_vectors(updated, belief_settings.curvature)
+                if isinstance(belief_settings, KalmanSettings)
+                else kronecker_increment_vectors(updated),
+                active,
+            )
         return (
             _input_prediction_error(updated),
             _precision_increments(network, carry_precisions(updated)),
@@ -1577,7 +1592,21 @@ def _batch_step(
         weights = sample_weight / jnp.where(total > 0, total, 1.0)
 
     new_network = network
-    if learns:
+    if isinstance(belief_settings, KalmanSettings):
+        # Every sample whose observed layer carries a prediction error is one
+        # observation: it adds its precision to the belief, and the gradient is the
+        # mean of the batch times the number of such samples.
+        vectors, active = kronecker
+        new_network = vectorised_kalman_update(
+            new_network,
+            belief_settings,
+            vectors,
+            weights,
+            active if sample_weight is None else active * sample_weight,
+            weight_reuse=weight_reuse,
+            trust_region_scale=trust_region_scale,
+        )
+    elif learns:
         # A weight applied k times per sample sums the gradients and curvatures of
         # its k uses, so both contractions are scaled by weight_reuse.
         learning_weights = weights * weight_reuse

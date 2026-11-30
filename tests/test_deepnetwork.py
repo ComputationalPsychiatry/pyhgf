@@ -549,7 +549,7 @@ def test_fit_invalid_learning_kind():
             x=np.zeros((5, 3)),
             y=np.zeros((5, 2)),
             optimiser=optax.sgd(0.1),
-            learning_kind="kalman",
+            learning_kind="newton",
         )
 
 
@@ -2221,11 +2221,18 @@ def _variational_gradients(swept):
     """Return the variational gradient of every weight matrix of a swept network.
 
     One entry per element, ``None`` for the observed layer, each from
-    :func:`~pyhgf.updates.vectorised.learning.variational.vectorised_variational_gradient`.
+    :func:`~pyhgf.updates.vectorised.learning.variational.vectorised_variational_gradient`
+    with the precisions of
+    :func:`~pyhgf.updates.vectorised.learning.variational.factorised_posterior_precisions`,
+    as the learning sweep assembles them.
     """
-    from pyhgf.updates.vectorised.learning import vectorised_variational_gradient
+    from pyhgf.updates.vectorised.learning import (
+        factorised_posterior_precisions,
+        vectorised_variational_gradient,
+    )
 
     layers = swept.layers
+    precisions = factorised_posterior_precisions(swept)
     return (None,) + tuple(
         vectorised_variational_gradient(
             parent_state=parent.state,
@@ -2235,8 +2242,9 @@ def _variational_gradients(swept):
             parent_has_constant=parent.add_constant_input,
             child_is_input_layer=child.is_input_layer,
             mean_field_updates=swept.mean_field_updates,
+            parent_precision=precision,
         )
-        for parent, child in zip(layers[1:], layers[:-1])
+        for parent, child, precision in zip(layers[1:], layers[:-1], precisions[1:])
     )
 
 
@@ -2310,6 +2318,106 @@ def test_variational_gradient_matches_the_exact_expectation():
         second = mean[parent] ** 2 + cov[(parent, parent)]
         expected = own[child] * (moment - weights[k] * second)
         np.testing.assert_allclose(-grads[k][0, 0], expected, rtol=1e-5)
+
+
+@pytest.mark.parametrize("feedforward_uncertainty", [False, True])
+def test_weight_learning_reads_the_factorised_posterior_of_the_parents(
+    feedforward_uncertainty,
+):
+    r"""The variances of the parents in weight learning are those of a factorised belief.
+
+    With the top layer clamped to the predictors, the units of the hidden layer are
+    independent before the observation, and a linear observed layer gives them the
+    exact posterior precision
+    :math:`\Lambda = \operatorname{diag}(\hat{\pi}_b) + W^\top
+    \operatorname{diag}(\pi_a) W`. The belief that factorises over the hidden units
+    has the precisions of its diagonal, which the variational gradient and the input
+    increment of the Kronecker-factored weight belief read, whether or not the update
+    sweep integrates the other parents of each child. With ``feedforward_uncertainty``
+    the sweep stores lower precisions, the marginal ones. Summed over the observed
+    units, the variance of their predictions is then further from its value under
+    the exact posterior with a diagonal of the marginal variances than with the
+    factorised belief.
+    """
+    from pyhgf.updates.vectorised.learning import (
+        factorised_posterior_precisions,
+        kronecker_increment_vectors,
+    )
+
+    jax.config.update("jax_enable_x64", True)
+    try:
+        rng = np.random.default_rng(0)
+        n_hidden, n_observed = 5, 4
+        w1 = rng.normal(size=(n_observed, n_hidden)) / np.sqrt(n_hidden)
+        w2 = rng.normal(size=(n_hidden, 2))
+        hidden_precision = rng.uniform(0.5, 2.0, size=n_hidden)
+        observed_precision = rng.uniform(0.5, 3.0, size=n_observed)
+        x, y = rng.normal(size=2), rng.normal(size=n_observed)
+
+        net = DeepNetwork(
+            coupling_fn=lambda v: v,
+            tonic_volatility=True,
+            feedforward_uncertainty=feedforward_uncertainty,
+        )
+        layer = {
+            "volatility_parent": False,
+            "tonic_volatility": -40.0,
+            "add_constant_input": False,
+        }
+        net.add_layer(size=n_observed, precision=observed_precision, **layer)
+        net.add_layer(size=n_hidden, precision=hidden_precision, **layer)
+        net.add_layer(
+            size=2,
+            precision=1e12,
+            expected_precision=1e12,
+            conditional_expected_precision=1e12,
+            **layer,
+        )
+        layers = list(net.state.layers)
+        layers[1] = dataclasses.replace(layers[1], weights_mean=jnp.asarray(w1))
+        layers[2] = dataclasses.replace(layers[2], weights_mean=jnp.asarray(w2))
+        state = dataclasses.replace(net.state, layers=tuple(layers))
+        swept = update_sweep(prediction_sweep(state, jnp.asarray(x)), jnp.asarray(y))
+
+        # The exact posterior of the hidden layer given the predictors and y.
+        joint_precision = (
+            np.diag(hidden_precision) + w1.T @ np.diag(observed_precision) @ w1
+        )
+        exact_covariance = np.linalg.inv(joint_precision)
+        factorised = np.diag(joint_precision)
+
+        precisions = factorised_posterior_precisions(swept)
+        np.testing.assert_allclose(precisions[1], factorised, rtol=1e-6)
+        # The top layer is clamped: it keeps the precision of its state.
+        np.testing.assert_array_equal(precisions[2], swept.layers[2].state.precision)
+
+        stored = np.asarray(swept.layers[1].state.precision)
+        if feedforward_uncertainty:
+            # Each child is conditioned on one parent at a time: marginal precisions.
+            assert np.all(stored < factorised * (1 - 1e-3))
+            # Variance of the predictions of the observed units under the posterior.
+            exact = np.einsum("ab,bc,ac->a", w1, exact_covariance, w1)
+            factorised_error = np.abs(w1**2 @ (1 / factorised) - exact).sum()
+            stored_error = np.abs(w1**2 @ (1 / stored) - exact).sum()
+            assert factorised_error < 0.5 * stored_error
+        else:
+            np.testing.assert_allclose(stored, factorised, rtol=1e-6)
+
+        # The input increment of the Kronecker-factored weight belief.
+        _, _, activation, variance = kronecker_increment_vectors(swept)[1]
+        mean = np.asarray(swept.layers[1].state.mean)
+        np.testing.assert_allclose(activation, mean, rtol=1e-6)
+        np.testing.assert_allclose(variance, 1 / factorised, rtol=1e-6)
+
+        # The variational gradient of the weights predicting the observed layer.
+        expected = observed_precision[:, None] * (
+            np.outer(y - w1 @ mean, mean) - w1 / factorised[None, :]
+        )
+        np.testing.assert_allclose(
+            -_variational_gradients(swept)[1], expected, rtol=1e-6, atol=1e-9
+        )
+    finally:
+        jax.config.update("jax_enable_x64", False)
 
 
 @pytest.mark.parametrize("gradient", ["variational", "backprop"])
@@ -2595,7 +2703,11 @@ def test_kronecker_step_is_the_preconditioned_gradient_in_its_trust_region():
 
 
 def test_kronecker_learning():
-    """``fit`` trains with the Kronecker rule and keeps its factors across calls."""
+    """``fit`` trains with the Kronecker rule and keeps its factors across calls.
+
+    ``batch_update`` defaults to the precision-weighted gradient, the only one batch
+    learning accepts, and refuses the variational gradient.
+    """
     net = (
         DeepNetwork(coupling_fn=jax.nn.leaky_relu, feedforward_uncertainty=True)
         .add_layer(size=2)
@@ -2625,8 +2737,18 @@ def test_kronecker_learning():
         np.isfinite(np.asarray(layer.weights_mean)).all()
         for layer in net.state.layers[1:]
     )
+    before = [np.asarray(layer.weights_mean) for layer in net.state.layers[1:]]
+    net.batch_update(x, y, learning_kind="kronecker")
+    after = [np.asarray(layer.weights_mean) for layer in net.state.layers[1:]]
+    assert all(np.isfinite(a).all() for a in after)
+    assert any(not np.allclose(a, b) for a, b in zip(after, before))
     with pytest.raises(NotImplementedError, match="online learning"):
-        net.batch_update(x, y, learning_kind="kronecker")
+        net.batch_update(
+            x,
+            y,
+            learning_kind="kronecker",
+            learning_kwargs={"gradient": "variational"},
+        )
 
 
 def test_kronecker_requirements():
@@ -2721,7 +2843,12 @@ def test_kronecker_batch_factors_average_the_active_samples():
         net.state.layers[1].weights_input_factor, h.T @ h / 3, rtol=1e-5, atol=1e-7
     )
     with pytest.raises(NotImplementedError, match="online learning"):
-        net.batch_update(x, jnp.asarray(y), learning_kind="kronecker")
+        net.batch_update(
+            x,
+            jnp.asarray(y),
+            learning_kind="kronecker",
+            learning_kwargs={"gradient": "variational"},
+        )
 
 
 def test_kronecker_bias_correction_averages_the_increments():
@@ -2912,3 +3039,64 @@ def test_kronecker_anchor_requirements():
     with pytest.raises(ValueError, match="anchor_prior must be zero or positive"):
         resolve_kronecker_settings({"anchor_prior": -1.0})
     assert resolve_kronecker_settings({}).anchor == 0.0
+
+
+def test_kronecker_replaces_factors_of_another_kind():
+    """Installed factors are kept only by a call that reads them as the same kind.
+
+    Factors started at the identity are running means, and bias-corrected factors are
+    decayed sums beside a mass, so a call that switches ``bias_correction`` installs
+    fresh factors, and an ``anchor`` then finds the mass it requires. The factors of a
+    Kalman weight belief hold a precision, so a Kronecker-factored belief replaces them
+    and removes the prior precision, and a Kalman weight belief replaces Kronecker
+    factors with their mass and slow mean.
+    """
+    net = (
+        DeepNetwork(coupling_fn=jax.nn.leaky_relu)
+        .add_layer(size=2, volatility_parent=False)
+        .add_layer(size=3, volatility_parent=False)
+    )
+    net = net.weight_initialisation("he", key=jax.random.key(1))
+    x = jnp.array([[0.2, -0.5, 1.0], [1.3, 0.8, -0.4]])
+    y = jnp.array([[0.6, 0.1], [-0.3, 0.4]])
+    h = np.concatenate([np.asarray(jax.nn.leaky_relu(x)), np.ones((2, 1))], axis=1)
+    plain = {"gradient": "precision_weighted"}
+    corrected = {**plain, "bias_correction": True, "memory": float("inf")}
+
+    def fit(settings):
+        net.fit(
+            x,
+            y,
+            learning_kind="kronecker",
+            learning_kwargs=settings,
+            check_gradient_health=False,
+        )
+        return net.state.layers[1]
+
+    assert fit(plain).weights_factor_mass is None
+    # Bias-corrected factors start at zero: with an infinite memory they are the sums
+    # of the increments of this call alone.
+    layer = fit(corrected)
+    np.testing.assert_allclose(layer.weights_factor_mass, 2.0)
+    np.testing.assert_allclose(
+        layer.weights_input_factor, h.T @ h, rtol=1e-5, atol=1e-6
+    )
+    # Factors of the same kind are kept, and an anchor finds the mass it requires.
+    layer = fit({**corrected, "anchor": 0.5})
+    np.testing.assert_allclose(layer.weights_factor_mass, 4.0)
+    assert layer.weights_anchor_mean is not None
+    # Factors started at the identity replace them, without a mass or a slow mean.
+    layer = fit(plain)
+    assert layer.weights_factor_mass is None
+    assert layer.weights_anchor_mean is None
+
+    fit({**corrected, "anchor": 0.5})
+    net.install_kalman_belief(prior_precision=2.0)
+    layer = net.state.layers[1]
+    np.testing.assert_array_equal(layer.weights_input_factor, 2.0 * np.eye(4))
+    assert layer.weights_factor_mass is None
+    assert layer.weights_anchor_mean is None
+    net.install_kronecker_belief()
+    layer = net.state.layers[1]
+    np.testing.assert_array_equal(layer.weights_input_factor, np.eye(4))
+    assert layer.weights_prior_precision is None
