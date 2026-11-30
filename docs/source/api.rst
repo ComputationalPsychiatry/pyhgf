@@ -327,6 +327,7 @@ The ``"variational"`` gradient of ``"kronecker"``.
 
     vectorised_variational_gradient
     relaxed_effective_precision
+    factorised_posterior_precisions
 
 Backprop gradient
 -----------------
@@ -372,6 +373,22 @@ The weight belief of ``"kronecker"``.
     kronecker_direction
     kronecker_step_scale
     kronecker_slow_mean_update
+
+Kalman weight belief
+--------------------
+
+The weight belief of ``"kalman"``: a Bayesian update of a Kronecker-factored belief
+about each weight matrix, with no step size.
+
+.. currentmodule:: pyhgf.updates.vectorised.learning.kalman
+
+.. autosummary::
+   :toctree: generated/pyhgf.updates.vectorised.learning.kalman
+
+    resolve_kalman_settings
+    kalman_increment_vectors
+    kalman_projection
+    vectorised_kalman_update
 
 Model
 *****

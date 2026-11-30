@@ -86,6 +86,28 @@ def _volatile_coupling_moments(network: VectorisedNetwork) -> str:
     return "taylor"
 
 
+def _integrates_other_parents(
+    child_kind: str, feedforward_uncertainty: bool, predict_precision: bool
+) -> bool:
+    r"""Whether a parent's update integrates the other parents of its child.
+
+    The posterior-step relaxation conditions a Gaussian child :math:`a` on the updated
+    parent :math:`b` alone, with the other parents of :math:`a` integrated over their
+    predicted beliefs (:math:`\bar{\pi}_{a|b}`), when the prediction step integrates
+    them too: with ``feedforward_uncertainty`` and ``predict_precision``, the
+    condition under which the predicted precision of a child carries the variance of
+    its value parents (see :func:`_volatile_coupling_moments`). Otherwise the
+    prediction step treats the parents as known, and so does the posterior step
+    (:math:`\bar{\pi}_a`). Binary and categorical children keep their canonical
+    factors.
+    """
+    return (
+        feedforward_uncertainty
+        and predict_precision
+        and child_kind in ("volatile", "continuous")
+    )
+
+
 def _edge_mask(elem) -> Optional[jnp.ndarray]:
     """Boolean mask of the weights that are edges, or ``None`` when all of them are.
 

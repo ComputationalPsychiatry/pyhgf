@@ -9,19 +9,31 @@ It is not a rank-one product, so it is assembled per weight matrix rather than f
 factors of :mod:`~pyhgf.updates.vectorised.learning.factors`.
 :func:`relaxed_effective_precision` is the precision of a child's prediction under the
 observations, which the gradient shrinks the weights by and the Kronecker-factored
-weight belief uses as its output increment.
+weight belief uses as its output increment. :func:`factorised_posterior_precisions`
+returns the posterior precisions of the parents under a belief that factorises over the
+units of a layer, which the gradient and the input increment of the Kronecker-factored
+weight belief read as the variances of the parents.
 """
 
 from __future__ import annotations
 
-from typing import Callable
+from typing import Callable, Optional
 
 import jax.numpy as jnp
 from jax import grad as jgrad
 from jax import vmap
 
-from pyhgf.typing.vectorised import LayerState
-from pyhgf.updates.vectorised.elements import _EPS
+from pyhgf.typing.vectorised import LayerState, VectorisedNetwork
+from pyhgf.updates.vectorised.elements import (
+    _EPS,
+    _child_view,
+    _integrates_other_parents,
+    _sweeps_reach_top,
+    _volatile_coupling_moments,
+)
+from pyhgf.updates.vectorised.volatile.posterior import (
+    vectorised_posterior_update_precision_value_level,
+)
 
 #: The ``gradient`` setting of ``"kronecker"`` whose gradient is not rank-one and is
 #: assembled by :func:`vectorised_variational_gradient` instead of the factors of
@@ -71,6 +83,92 @@ def relaxed_effective_precision(
     return conditional * evidence / jnp.maximum(conditional + evidence, _EPS)
 
 
+def factorised_posterior_precisions(network: VectorisedNetwork) -> tuple:
+    r"""Posterior precisions of the layers under a belief that factorises over units.
+
+    The weights predicting child :math:`a` from the parents :math:`b` are learned
+    from the belief over the whole parent layer. With the coupling functions replaced
+    by linear functions of slope :math:`A_b`, as in the update sweep, the children
+    :math:`a` give the parent layer the joint posterior precision
+
+    .. math::
+
+        \Lambda_{bb'} = \hat{\pi}_b\, \delta_{bb'}
+            + \sum_a s_a\, W_{ab} A_b\, W_{ab'} A_{b'},
+
+    with :math:`\hat{\pi}_b` the expected precision of parent :math:`b` and
+    :math:`s_a` the relaxed effective precision of child :math:`a`
+    (:func:`relaxed_effective_precision`). The Gaussian belief :math:`q` that
+    factorises over the units of the layer and minimises the Kullback-Leibler
+    divergence from :math:`q` to this posterior has the precisions of its diagonal,
+
+    .. math::
+
+        \Lambda_{bb} = \hat{\pi}_b + A_b^2 \sum_a W_{ab}^2\, s_a,
+
+    which this function returns for every layer that the update sweep updates.
+
+    The posterior precision :math:`\pi_b` that the update sweep stores is
+    :math:`\Lambda_{bb}` when the sweep conditions each child on all of its parents.
+    When the sweep integrates the other parents of a child over their predicted
+    beliefs (a Gaussian child, with ``feedforward_uncertainty`` and
+    ``predict_precision``, see
+    :func:`~pyhgf.updates.vectorised.volatile.posterior.vectorised_posterior_update_precision_value_level`),
+    :math:`1 / \pi_b` is instead the marginal variance of unit :math:`b`,
+    :math:`(\Lambda^{-1})_{bb} \geq 1 / \Lambda_{bb}`, exactly when no two children of
+    :math:`b` share another parent and approximately otherwise. :math:`\Lambda_{bb}`
+    is then computed here from the same messages, with each child conditioned on all
+    of its parents. The two precisions are equal when every child has a single
+    parent.
+
+    Parameters
+    ----------
+    network :
+        The network after the update sweep, with its layers added one by one.
+
+    Returns
+    -------
+    tuple
+        One array of precisions per element, shape ``(n_nodes,)``, ``None`` for the
+        bottom element. A top element that the sweeps do not update keeps the
+        precision of its state.
+    """
+    elements = network.layers
+    top = len(elements) - 1
+    precisions: list = [None]
+    for i in range(1, len(elements)):
+        parent = elements[i]
+        child_state, child_kind, child_is_input_layer = _child_view(elements[i - 1])
+        if (
+            (i < top or _sweeps_reach_top(network))
+            and not network.mean_field_updates
+            and _integrates_other_parents(
+                child_kind, network.feedforward_uncertainty, network.predict_precision
+            )
+        ):
+            # The sweep stored the marginal precisions of the units. The precisions
+            # of the factorised belief come from the same update with each child
+            # conditioned on all of its parents, and take the bounds of the sweep.
+            n_parents = parent.state.mean.shape[-1]
+            precisions.append(
+                jnp.clip(
+                    vectorised_posterior_update_precision_value_level(
+                        layer=parent.state,
+                        child=child_state,
+                        weights=parent.weights_mean[:, :n_parents],
+                        coupling_fn=parent.coupling_fn,
+                        child_is_input_layer=child_is_input_layer,
+                        coupling_moments=_volatile_coupling_moments(network),
+                    ),
+                    parent.state.expected_precision,
+                    network.max_posterior_precision,
+                )
+            )
+        else:
+            precisions.append(parent.state.precision)
+    return tuple(precisions)
+
+
 def vectorised_variational_gradient(
     parent_state: LayerState,
     child_state: LayerState,
@@ -79,6 +177,7 @@ def vectorised_variational_gradient(
     parent_has_constant: bool = False,
     child_is_input_layer: bool = False,
     mean_field_updates: bool = False,
+    parent_precision: Optional[jnp.ndarray] = None,
 ) -> jnp.ndarray:
     r"""Descent gradient of one weight matrix under the posterior of the beliefs.
 
@@ -97,7 +196,10 @@ def vectorised_variational_gradient(
 
     with the units of the parent layer independent of each other, :math:`\rho_a` the
     posterior mean of the child's noise :math:`x_a - \sum_b W_{ab}\, g(x_b) - c_a`,
-    and :math:`\mathrm{Var}(x_b) = 1/\pi_b` the parent's posterior variance. On the
+    and :math:`\mathrm{Var}(x_b) = 1/\pi_b` the parent's posterior variance under a
+    belief that factorises over the units of its layer: :math:`\pi_b` is
+    ``parent_precision``, the precision of
+    :func:`factorised_posterior_precisions`. On the
     relaxed edge the posterior covariance is :math:`\mathrm{Cov}(x_a, x_b) =
     \bar{\pi}_a W_{ab}\, g'(\mu_b) / ((\bar{\pi}_a + \pi^y_a)\, \pi_b)`, with
     :math:`\pi^y_a = \pi_a - \hat{\pi}_a` the evidence the child received from below,
@@ -130,9 +232,13 @@ def vectorised_variational_gradient(
             = \frac{\bar{\pi}_a\, \pi_a}{\bar{\pi}_a + \pi^y_a}\, \delta_a
             - s_a\, \Delta_a,
 
-    the prediction error the child sends its parents, weighted by the relaxed gain of
-    :func:`~pyhgf.updates.vectorised.volatile.posterior.vectorised_posterior_update_mean_value_level`,
-    less the part of it that the parents' moves explain. For the clamped observed
+    the prediction error of the child, weighted by its relaxed gain given all of its
+    parents, less the part of it that the parents' moves explain. The gain is that of
+    :func:`~pyhgf.updates.vectorised.volatile.posterior.vectorised_posterior_update_mean_value_level`
+    when the update sweep conditions the child on all of its parents. When the sweep
+    integrates the other parents of the child over their predicted beliefs, its gain
+    depends on the edge, and the gain given all of the parents still applies here:
+    the noise of the child is read at the posterior means of all of its parents. For the clamped observed
     layer and under ``mean_field_updates`` this is the difference of the posterior
     means, :math:`\rho_a = \mu_a - \sum_b W_{ab}\, g(\mu_b) - c_a`. On a hidden child
     with more than one unit the two differ: the child's mean is formed with the
@@ -162,6 +268,11 @@ def vectorised_variational_gradient(
         Whether the child is the clamped observed layer.
     mean_field_updates :
         Whether the beliefs follow the mean-field updates.
+    parent_precision :
+        The posterior precision :math:`\pi_b` of the parents under a belief that
+        factorises over the units of their layer, shape ``(n_parent,)``, as
+        :func:`factorised_posterior_precisions` returns it. ``None`` (default) reads
+        the posterior precision of ``parent_state``.
 
     Returns
     -------
@@ -202,7 +313,9 @@ def vectorised_variational_gradient(
         ) - shrink * (prediction - child_state.expected_mean)
 
     slope = vmap(jgrad(coupling_fn))(parent_state.mean)
-    parent_variance = slope**2 / jnp.maximum(parent_state.precision, _EPS)
+    if parent_precision is None:
+        parent_precision = parent_state.precision
+    parent_variance = slope**2 / jnp.maximum(parent_precision, _EPS)
 
     ascent = weighted_residual[:, None] * activation[None, :] - matrix * (
         shrink[:, None] * parent_variance[None, :]

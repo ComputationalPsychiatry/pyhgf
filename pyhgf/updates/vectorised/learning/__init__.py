@@ -19,14 +19,16 @@ weight matrix of a network:
   of ``"synaptic_uncertainty"``.
 - :mod:`~pyhgf.updates.vectorised.learning.kronecker`: the Kronecker-factored weight
   belief of ``"kronecker"``.
+- :mod:`~pyhgf.updates.vectorised.learning.kalman`: the Kalman weight belief of
+  ``"kalman"``.
 - :mod:`~pyhgf.updates.vectorised.learning.optimiser`: the optax step of the two
   gradient kinds.
 
 The gradient kinds (``"standard"`` and ``"precision_weighted"``) hand a descent gradient
-to an optax optimiser. The weight-belief kinds (``"synaptic_uncertainty"`` and
-``"kronecker"``) carry a precision for the weights and take their own step along a
-descent gradient; ``"kronecker"`` can also descend the ``"variational"`` or the
-``"backprop"`` gradient. Every public name of the submodules is importable from this
+to an optax optimiser. The weight-belief kinds (``"synaptic_uncertainty"``,
+``"kronecker"`` and ``"kalman"``) carry a precision for the weights and take their own
+step; ``"kronecker"`` can also descend the ``"variational"`` or the ``"backprop"``
+gradient, and ``"kalman"`` reads its own gradient from the layers. Every public name of the submodules is importable from this
 package.
 """
 
@@ -39,6 +41,16 @@ from pyhgf.updates.vectorised.learning.factors import (
     clamped_layer_evidence,
     evidence_pullback,
     learning_weights_vectorised,
+)
+from pyhgf.updates.vectorised.learning.kalman import (
+    KALMAN_CURVATURES,
+    KALMAN_DEFAULTS,
+    KALMAN_KIND,
+    KalmanSettings,
+    kalman_increment_vectors,
+    kalman_projection,
+    resolve_kalman_settings,
+    vectorised_kalman_update,
 )
 from pyhgf.updates.vectorised.learning.kronecker import (
     KRONECKER_DEFAULTS,
@@ -62,15 +74,20 @@ from pyhgf.updates.vectorised.learning.synaptic_uncertainty import (
 )
 from pyhgf.updates.vectorised.learning.variational import (
     VARIATIONAL_KIND,
+    factorised_posterior_precisions,
     relaxed_effective_precision,
     vectorised_variational_gradient,
 )
 
 __all__ = [
     "BACKPROP_KIND",
+    "KALMAN_CURVATURES",
+    "KALMAN_DEFAULTS",
+    "KALMAN_KIND",
     "KRONECKER_DEFAULTS",
     "KRONECKER_GRADIENTS",
     "KRONECKER_KIND",
+    "KalmanSettings",
     "KroneckerSettings",
     "SEPARABLE_KINDS",
     "SYNAPTIC_UNCERTAINTY_DEFAULTS",
@@ -78,6 +95,9 @@ __all__ = [
     "VARIATIONAL_KIND",
     "clamped_layer_evidence",
     "evidence_pullback",
+    "factorised_posterior_precisions",
+    "kalman_increment_vectors",
+    "kalman_projection",
     "kronecker_direction",
     "kronecker_factor_update",
     "kronecker_increment_vectors",
@@ -86,9 +106,11 @@ __all__ = [
     "kronecker_step_scale",
     "learning_weights_vectorised",
     "relaxed_effective_precision",
+    "resolve_kalman_settings",
     "resolve_kronecker_settings",
     "resolve_synaptic_uncertainty_settings",
     "vectorised_backprop_gradient",
+    "vectorised_kalman_update",
     "vectorised_kronecker_update",
     "vectorised_synaptic_uncertainty_update",
     "vectorised_variational_gradient",
