@@ -14,8 +14,9 @@ notebooks/0.4-Planning_and_acting.ipynb
 notebooks/0.5-Deep_networks_theory.ipynb
 notebooks/0.6-Prospective_configuration.ipynb
 notebooks/0.7-Deep_networks_implementation.ipynb
-notebooks/0.8-Convolutional_networks.ipynb
-notebooks/0.9-Transformers.ipynb
+notebooks/0.8-Weight_learning.ipynb
+notebooks/0.9-Convolutional_networks.ipynb
+notebooks/0.10-Transformers.ipynb
 ```
 
 ```{toctree}

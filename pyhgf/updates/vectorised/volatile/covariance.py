@@ -337,6 +337,15 @@ def message_to_parent(
 
     with :math:`V` square and :math:`t = 1` for the directions without evidence.
 
+    Under a weight belief, :math:`\bar{P}_a^{-1}` holds the variance :math:`V^{\alpha}_a`
+    of the incoming weights (``residual_variance``), which the next prediction adds
+    afresh. The precision that the layer carries is then the one given the weights as
+    well, one over the diagonal of :math:`(\bar{P}'_a + \Lambda_a)^{-1}` with
+    :math:`\bar{P}'^{-1}_a = \bar{P}_a^{-1} - \operatorname{diag}(V^{\alpha}_a)`, from a
+    QR decomposition of :math:`B_a \bar{P}'^{-1/2}_a` stacked on the identity. The
+    message keeps :math:`\bar{P}_a`, since the weights that take it to the layer above
+    are uncertain.
+
     Parameters
     ----------
     layer :
@@ -353,7 +362,8 @@ def message_to_parent(
     -------
     tuple
         The state of the layer with ``conditional_precision`` set to one over the
-        diagonal of :math:`(\bar{P}_a + \Lambda_a)^{-1}`, and the message
+        diagonal of :math:`(\bar{P}_a + \Lambda_a)^{-1}` (:math:`\bar{P}'_a` in place of
+        :math:`\bar{P}_a` under a weight belief), and the message
         :math:`(B'_a, z'_a)`, with ``min(n_rows, n_a)`` rows.
     """
     evidence_root, information_root = received
@@ -362,12 +372,24 @@ def message_to_parent(
     u, s, vt = jnp.linalg.svd(evidence_root / scale, full_matrices=True)
     n_kept = s.shape[0]
     shrink = 1.0 / jnp.hypot(1.0, s)
-    all_shrink = jnp.ones(vt.shape[0], dtype=s.dtype).at[:n_kept].set(shrink)
-    relative_variance = jnp.sum((all_shrink[:, None] * vt) ** 2, axis=0)
+    if layer.residual_variance is None:
+        carried = conditional
+        all_shrink = jnp.ones(vt.shape[0], dtype=s.dtype).at[:n_kept].set(shrink)
+        relative_variance = jnp.sum((all_shrink[:, None] * vt) ** 2, axis=0)
+    else:
+        # Without the variance of the weights, which the next prediction adds afresh.
+        carried = 1.0 / jnp.maximum(
+            1.0 / conditional - layer.residual_variance, 1.0 / max_posterior_precision
+        )
+        identity = jnp.eye(conditional.shape[0], dtype=s.dtype)
+        r = jnp.linalg.qr(
+            jnp.vstack([evidence_root / jnp.sqrt(carried), identity]), mode="r"
+        )
+        relative_variance = jnp.sum(solve_triangular(r, identity) ** 2, axis=1)
     layer = dataclasses.replace(
         layer,
         conditional_precision=jnp.clip(
-            conditional / relative_variance, conditional, max_posterior_precision
+            carried / relative_variance, carried, max_posterior_precision
         ),
     )
     return layer, (

@@ -27,7 +27,6 @@ from pyhgf.updates.prediction.continuous import (
     predict_value_coupling_variance,
 )
 from pyhgf.updates.vectorised.learning import (
-    evidence_pullback,
     learning_weights_vectorised,
 )
 from pyhgf.updates.vectorised.volatile.prediction import vectorised_layer_prediction
@@ -651,7 +650,7 @@ def test_weight_factor_is_the_activation_the_prediction_read():
             jnp.asarray(rng.normal(size=2)),
         )
         parent, child = state.layers[1], state.layers[0]
-        _, factor, _ = learning_weights_vectorised(
+        _, factor = learning_weights_vectorised(
             parent_state=parent.state,
             child_state=child.state,
             coupling_fn=parent.coupling_fn,
@@ -694,42 +693,6 @@ def test_weight_factor_is_the_activation_the_prediction_read():
             np.testing.assert_allclose(jacobian[node, node], factor, rtol=1e-5)
         # the factor is not the coupling function at the posterior mean
         assert np.max(np.abs(factor[:-1] - coupling(parent.state.mean))) > 1e-2
-
-
-def test_evidence_pullback_takes_the_mean_slope():
-    """The evidence is carried up with the slope that the posterior update uses."""
-    rng = np.random.default_rng(13)
-    coupling = resolve_coupling_fn("relu")
-    net = JaxDeepNetwork(
-        coupling_fn="relu", feedforward_uncertainty=True, coupling_moments="exact"
-    )
-    net = net.add_layer(2).add_layer(4).add_layer(3).weight_initialisation("he")
-    state = prediction_sweep(net.state, jnp.asarray(rng.normal(size=3)))
-    parent = state.layers[1]
-    evidence, noise = jnp.array([2.0, 0.5]), jnp.array([0.1, 0.3])
-    softened = evidence / (1.0 + noise * evidence)
-    base = jnp.matmul(parent.weights_mean[:, :-1].T ** 2, softened)
-
-    def pullback(coupling_moments):
-        return evidence_pullback(
-            parent_state=parent.state,
-            child_evidence=evidence,
-            child_process_noise=noise,
-            weights=parent.weights_mean,
-            coupling_fn=parent.coupling_fn,
-            parent_has_constant=parent.add_constant_input,
-            coupling_moments=coupling_moments,
-        )
-
-    _, _, slope = coupling.moments(
-        parent.state.expected_mean, 1.0 / parent.state.expected_precision
-    )
-    np.testing.assert_allclose(pullback("exact"), base * slope**2, rtol=1e-5)
-    np.testing.assert_allclose(
-        pullback("taylor"),
-        base * coupling.df(parent.state.expected_mean) ** 2,
-        rtol=1e-5,
-    )
 
 
 @pytest.mark.parametrize(

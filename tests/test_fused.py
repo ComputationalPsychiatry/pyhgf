@@ -137,10 +137,10 @@ def test_fused_trust_region_scale_multiplies_the_kronecker_bound():
 def test_fused_kronecker_part_learns_with_its_default_settings():
     """A Kronecker part with its default settings steps the precision-weighted gradient.
 
-    Batch learning accepts the precision-weighted gradient only, so it is the default
-    there, and the default part moves the weights as a part that names it does. A part
-    that names the variational gradient, which needs online learning, is refused when it
-    is built.
+    The precision-weighted gradient is the default of batch learning, and the default
+    part moves the weights as a part that names it does. A part that names the
+    variational gradient takes another step, and a part that names the backprop
+    gradient, which needs online learning, is refused when it is built.
     """
     rng = np.random.default_rng(4)
     k1, k2 = random.split(random.key(5))
@@ -157,14 +157,20 @@ def test_fused_kronecker_part_learns_with_its_default_settings():
         )
 
     weights = []
-    for part in (build(), build({"gradient": "precision_weighted"})):
+    for part in (
+        build(),
+        build({"gradient": "precision_weighted"}),
+        build({"gradient": "variational"}),
+    ):
         fused = FusedPipeline(part)
         fused.step(x, y)
         weights.append(np.asarray(fused.state[0].layers[1].weights_mean))
     np.testing.assert_allclose(weights[0], weights[1], rtol=1e-6)
     assert not np.allclose(weights[0][:, :-1], np.asarray(fc2.weight))
+    assert np.isfinite(weights[2]).all()
+    assert not np.allclose(weights[2], weights[0])
     with pytest.raises(NotImplementedError, match="online learning"):
-        build({"gradient": "variational"})
+        build({"gradient": "backprop"})
 
 
 def test_fused_precisions_carry_across_steps():

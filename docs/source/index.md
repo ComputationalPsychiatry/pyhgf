@@ -179,8 +179,9 @@ The framework extends predictive coding to deep neural networks through *prospec
 | Tutorial | Colab |
 | --- | --- |
 | [Building custom deep network architectures](https://computationalpsychiatry.github.io/pyhgf/notebooks/0.7-Deep_networks_implementation.html) | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/ComputationalPsychiatry/pyhgf/blob/master/docs/source/notebooks/0.7-Deep_networks_implementation.ipynb) |
-| [Convolutional predictive coding networks](https://computationalpsychiatry.github.io/pyhgf/notebooks/0.8-Convolutional_networks.html) | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/ComputationalPsychiatry/pyhgf/blob/master/docs/source/notebooks/0.8-Convolutional_networks.ipynb) |
-| [Transformer predictive coding networks](https://computationalpsychiatry.github.io/pyhgf/notebooks/0.9-Transformers.html) | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/ComputationalPsychiatry/pyhgf/blob/master/docs/source/notebooks/0.9-Transformers.ipynb) |
+| [Weight learning in deep predictive coding networks](https://computationalpsychiatry.github.io/pyhgf/notebooks/0.8-Weight_learning.html) | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/ComputationalPsychiatry/pyhgf/blob/master/docs/source/notebooks/0.8-Weight_learning.ipynb) |
+| [Convolutional predictive coding networks](https://computationalpsychiatry.github.io/pyhgf/notebooks/0.9-Convolutional_networks.html) | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/ComputationalPsychiatry/pyhgf/blob/master/docs/source/notebooks/0.9-Convolutional_networks.ipynb) |
+| [Transformer predictive coding networks](https://computationalpsychiatry.github.io/pyhgf/notebooks/0.10-Transformers.html) | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/ComputationalPsychiatry/pyhgf/blob/master/docs/source/notebooks/0.10-Transformers.ipynb) |
 
 
 ## Acknowledgments

@@ -7,10 +7,8 @@ Each ``learning_kind`` of :class:`pyhgf.model.DeepNetwork` is implemented in one
 submodule, which holds the rule's equations and the step that applies them to every
 weight matrix of a network:
 
-- :mod:`~pyhgf.updates.vectorised.learning.factors`: the rank-one gradient and
-  importance factors of ``"standard"`` and ``"precision_weighted"``, which
-  ``"synaptic_uncertainty"`` also reads, and the evidence walk that feeds the importance
-  factor.
+- :mod:`~pyhgf.updates.vectorised.learning.factors`: the rank-one gradient factors of
+  ``"standard"`` and ``"precision_weighted"``.
 - :mod:`~pyhgf.updates.vectorised.learning.variational`: the ``"variational"``
   gradient of ``"kronecker"``.
 - :mod:`~pyhgf.updates.vectorised.learning.backprop`: the ``"backprop"`` gradient of
@@ -28,8 +26,8 @@ The gradient kinds (``"standard"`` and ``"precision_weighted"``) hand a descent 
 to an optax optimiser. The weight-belief kinds (``"synaptic_uncertainty"``,
 ``"kronecker"`` and ``"kalman"``) carry a precision for the weights and take their own
 step; ``"kronecker"`` can also descend the ``"variational"`` or the ``"backprop"``
-gradient, and ``"kalman"`` reads its own gradient from the layers. Every public name of the submodules is importable from this
-package.
+gradient, and ``"synaptic_uncertainty"`` and ``"kalman"`` read their own gradient from
+the layers. Every public name of the submodules is importable from this package.
 """
 
 from pyhgf.updates.vectorised.learning.backprop import (
@@ -38,8 +36,6 @@ from pyhgf.updates.vectorised.learning.backprop import (
 )
 from pyhgf.updates.vectorised.learning.factors import (
     SEPARABLE_KINDS,
-    clamped_layer_evidence,
-    evidence_pullback,
     learning_weights_vectorised,
 )
 from pyhgf.updates.vectorised.learning.kalman import (
@@ -70,12 +66,14 @@ from pyhgf.updates.vectorised.learning.synaptic_uncertainty import (
     SYNAPTIC_UNCERTAINTY_DEFAULTS,
     SynapticUncertaintySettings,
     resolve_synaptic_uncertainty_settings,
+    synaptic_uncertainty_vectors,
     vectorised_synaptic_uncertainty_update,
 )
 from pyhgf.updates.vectorised.learning.variational import (
     VARIATIONAL_KIND,
     factorised_posterior_precisions,
     relaxed_effective_precision,
+    variational_gradient_vectors,
     vectorised_variational_gradient,
 )
 
@@ -93,8 +91,6 @@ __all__ = [
     "SYNAPTIC_UNCERTAINTY_DEFAULTS",
     "SynapticUncertaintySettings",
     "VARIATIONAL_KIND",
-    "clamped_layer_evidence",
-    "evidence_pullback",
     "factorised_posterior_precisions",
     "kalman_increment_vectors",
     "kalman_projection",
@@ -109,6 +105,8 @@ __all__ = [
     "resolve_kalman_settings",
     "resolve_kronecker_settings",
     "resolve_synaptic_uncertainty_settings",
+    "synaptic_uncertainty_vectors",
+    "variational_gradient_vectors",
     "vectorised_backprop_gradient",
     "vectorised_kalman_update",
     "vectorised_kronecker_update",
