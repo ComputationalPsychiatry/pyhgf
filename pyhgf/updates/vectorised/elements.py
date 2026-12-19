@@ -10,7 +10,7 @@ kind, so that neither has to branch on the element type.
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Any, Optional
 
 import jax
 import jax.numpy as jnp
@@ -31,7 +31,7 @@ def _stack_slice(stack: LayerStack, index: int):
     return state, params, stack.weights_mean[index]
 
 
-def _child_view(elem):
+def _child_view(elem) -> tuple[Any, str, bool]:
     """Treat a ``Layer`` or ``LayerStack`` uniformly when acting as a child.
 
     Returns ``(state, kind, is_input_layer)``. What's needed when something above is
@@ -45,6 +45,49 @@ def _child_view(elem):
         state, _, _ = _stack_slice(elem, -1)
         return state, elem.kind, False  # interior; never the clamped leaf
     return elem.state, elem.kind, elem.is_input_layer
+
+
+def _map_stack_slices(stack: LayerStack, child_elem, matrix_fn, *per_slice):
+    """Apply ``matrix_fn`` to every weight matrix of a ``LayerStack``.
+
+    Slice :math:`k` of a stack holds the weights that predict its child from the layer
+    of that slice. The child of slice 0 is the element below the stack (``child_elem``),
+    with its own kind, which may be the clamped observed layer. The child of every other
+    slice is the slice below it, a hidden layer of the stack. Slice 0 is therefore
+    computed on its own and the other slices are mapped together.
+
+    ``matrix_fn(parent_state, weights, child_state, child_kind, child_is_input_layer,
+    *values)`` reads one slice: the state and the weight matrix of its layer, the view
+    of its child (see :func:`_child_view`), and the entry of each array of ``per_slice``
+    for that slice. It returns a PyTree of arrays whose structure is the same for every
+    slice.
+
+    Returns the results stacked along a leading axis over the slices. A stack of one
+    slice maps over an axis of length zero, and the result holds slice 0 alone.
+    """
+    child_state, child_kind, child_is_input_layer = _child_view(child_elem)
+    first_state, _, first_weights = _stack_slice(stack, 0)
+    first = matrix_fn(
+        first_state,
+        first_weights,
+        child_state,
+        child_kind,
+        child_is_input_layer,
+        *(values[0] for values in per_slice),
+    )
+    rest = jax.vmap(
+        lambda state, weights, below, *values: matrix_fn(
+            state, weights, below, stack.kind, False, *values
+        )
+    )(
+        jax.tree_util.tree_map(lambda x: x[1:], stack.state),
+        stack.weights_mean[1:],
+        jax.tree_util.tree_map(lambda x: x[:-1], stack.state),
+        *(values[1:] for values in per_slice),
+    )
+    return jax.tree_util.tree_map(
+        lambda f, r: jnp.concatenate([f[None, ...], r], axis=0), first, rest
+    )
 
 
 def _sweeps_reach_top(network: VectorisedNetwork) -> bool:
@@ -119,3 +162,20 @@ def _edge_mask(elem) -> Optional[jnp.ndarray]:
         return None
     n_children, n_parents = elem.weights_mean.shape[-2:]
     return jnp.eye(n_children, n_parents, dtype=bool)
+
+
+def _weights_variance(elem) -> Optional[jnp.ndarray]:
+    r"""Variance of every incoming weight of an element, or ``None`` without a belief.
+
+    One over the precision of the weight belief, :math:`1 / (\pi_p + \Delta)`, with
+    :math:`\pi_p` the element's ``weights_precision_prior`` and :math:`\Delta` its
+    ``weights_precision_delta``, shape of ``weights_mean``. The entries of a one-to-one
+    element that are not edges (see :func:`_edge_mask`) have no variance.
+    """
+    if elem.weights_precision_delta is None:
+        return None
+    variance = 1.0 / jnp.maximum(
+        elem.weights_precision_prior + elem.weights_precision_delta, _EPS
+    )
+    mask = _edge_mask(elem)
+    return variance if mask is None else jnp.where(mask, variance, 0.0)

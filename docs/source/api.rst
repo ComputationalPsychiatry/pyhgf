@@ -303,8 +303,7 @@ below is also importable from ``pyhgf.updates.vectorised.learning`` itself.
 Rank-one factors
 ----------------
 
-The gradient and importance factors of ``"standard"`` and ``"precision_weighted"``, and
-the evidence walk that feeds the importance factor of ``"synaptic_uncertainty"``.
+The gradient factors of ``"standard"`` and ``"precision_weighted"``.
 
 .. currentmodule:: pyhgf.updates.vectorised.learning.factors
 
@@ -312,8 +311,6 @@ the evidence walk that feeds the importance factor of ``"synaptic_uncertainty"``
    :toctree: generated/pyhgf.updates.vectorised.learning.factors
 
     learning_weights_vectorised
-    clamped_layer_evidence
-    evidence_pullback
 
 Variational gradient
 --------------------
@@ -326,6 +323,7 @@ The ``"variational"`` gradient of ``"kronecker"``.
    :toctree: generated/pyhgf.updates.vectorised.learning.variational
 
     vectorised_variational_gradient
+    variational_gradient_vectors
     relaxed_effective_precision
     factorised_posterior_precisions
 
@@ -353,6 +351,7 @@ The weight-belief rule of ``"synaptic_uncertainty"``.
    :toctree: generated/pyhgf.updates.vectorised.learning.synaptic_uncertainty
 
     resolve_synaptic_uncertainty_settings
+    synaptic_uncertainty_vectors
     vectorised_synaptic_uncertainty_update
 
 Kronecker-factored weight belief

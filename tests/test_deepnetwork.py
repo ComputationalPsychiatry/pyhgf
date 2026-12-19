@@ -2191,16 +2191,30 @@ def _weighted_batch_update(x, y, sample_weight, kind="precision_weighted"):
     return jax.tree_util.tree_leaves(net.state)
 
 
-@pytest.mark.parametrize("kind", ["precision_weighted", "synaptic_uncertainty"])
 @pytest.mark.parametrize("scale", [1.0, 100.0])
-def test_batch_update_sample_weight_is_normalised(kind, scale):
+def test_batch_update_sample_weight_is_normalised(scale):
     """Weights act through their proportions, and zero-weight rows count as absent."""
     x = jnp.array([[0.2, -0.5], [9.0, 8.0], [-0.7, 0.4], [-7.0, 6.0]])
     y = jnp.array([[0.6], [3.0], [0.1], [-2.0]])
-    weighted = _weighted_batch_update(
-        x, y, scale * jnp.array([0.02, 0.0, 0.05, 0.0]), kind
+    weighted = _weighted_batch_update(x, y, scale * jnp.array([0.02, 0.0, 0.05, 0.0]))
+    reference = _weighted_batch_update(x[::2], y[::2], jnp.array([2.0, 5.0]))
+    for actual, expected in zip(weighted, reference, strict=True):
+        np.testing.assert_allclose(actual, expected, rtol=2e-5, atol=2e-7)
+
+
+def test_batch_update_sample_weight_counts_observations_under_synaptic_uncertainty():
+    """The weight-belief rule sums the samples: a weight is a number of observations.
+
+    Zero-weight rows count as absent, and a sample of weight two counts as the same
+    sample seen twice.
+    """
+    kind = "synaptic_uncertainty"
+    x = jnp.array([[0.2, -0.5], [9.0, 8.0], [-0.7, 0.4], [-7.0, 6.0]])
+    y = jnp.array([[0.6], [3.0], [0.1], [-2.0]])
+    weighted = _weighted_batch_update(x, y, jnp.array([1.0, 0.0, 2.0, 0.0]), kind)
+    reference = _weighted_batch_update(
+        x[jnp.array([0, 2, 2])], y[jnp.array([0, 2, 2])], jnp.ones(3), kind
     )
-    reference = _weighted_batch_update(x[::2], y[::2], jnp.array([2.0, 5.0]), kind)
     for actual, expected in zip(weighted, reference, strict=True):
         np.testing.assert_allclose(actual, expected, rtol=2e-5, atol=2e-7)
 
@@ -2226,6 +2240,7 @@ def _variational_gradients(swept):
     :func:`~pyhgf.updates.vectorised.learning.variational.factorised_posterior_precisions`,
     as the learning sweep assembles them.
     """
+    from pyhgf.updates.vectorised.elements import _volatile_coupling_moments
     from pyhgf.updates.vectorised.learning import (
         factorised_posterior_precisions,
         vectorised_variational_gradient,
@@ -2243,6 +2258,7 @@ def _variational_gradients(swept):
             child_is_input_layer=child.is_input_layer,
             mean_field_updates=swept.mean_field_updates,
             parent_precision=precision,
+            coupling_moments=_volatile_coupling_moments(swept),
         )
         for parent, child, precision in zip(layers[1:], layers[:-1], precisions[1:])
     )
@@ -2320,6 +2336,43 @@ def test_variational_gradient_matches_the_exact_expectation():
         np.testing.assert_allclose(-grads[k][0, 0], expected, rtol=1e-5)
 
 
+def test_weight_learning_reads_a_clamped_top_layer_as_known():
+    """A top layer that the sweeps do not update carries no variance into learning.
+
+    The sweeps clamp it to the predictors and never read its posterior precision, so
+    the variational gradient and the input increment of the Kronecker-factored weight
+    belief give it a variance of zero: a top layer that sets only its expected
+    precision learns as one whose posterior precision is set as well.
+    """
+    from pyhgf.updates.vectorised.learning import (
+        factorised_posterior_precisions,
+        kronecker_increment_vectors,
+    )
+
+    def swept(top_precision):
+        net = DeepNetwork(coupling_fn=jnp.tanh)
+        net.add_layer(size=2, precision=4.0, expected_precision=4.0)
+        net.add_layer(size=3, volatility_parent=False)
+        net.add_layer(
+            size=2,
+            coupling_fn="identity",
+            precision=top_precision,
+            expected_precision=1e9,
+        )
+        net = net.weight_initialisation("xavier", key=jax.random.key(0))
+        return update_sweep(
+            prediction_sweep(net.state, jnp.array([0.4, -1.1])), jnp.array([0.3, 0.8])
+        )
+
+    default, known = swept(1.0), swept(1e12)
+    assert np.all(np.isinf(factorised_posterior_precisions(default)[2]))
+    for low, high in zip(
+        _variational_gradients(default)[1:], _variational_gradients(known)[1:]
+    ):
+        np.testing.assert_allclose(low, high, rtol=1e-6, atol=1e-9)
+    np.testing.assert_array_equal(kronecker_increment_vectors(default)[2][3], 0.0)
+
+
 @pytest.mark.parametrize("feedforward_uncertainty", [False, True])
 def test_weight_learning_reads_the_factorised_posterior_of_the_parents(
     feedforward_uncertainty,
@@ -2388,8 +2441,8 @@ def test_weight_learning_reads_the_factorised_posterior_of_the_parents(
 
         precisions = factorised_posterior_precisions(swept)
         np.testing.assert_allclose(precisions[1], factorised, rtol=1e-6)
-        # The top layer is clamped: it keeps the precision of its state.
-        np.testing.assert_array_equal(precisions[2], swept.layers[2].state.precision)
+        # The top layer is clamped to the predictors, which are known.
+        assert np.all(np.isinf(precisions[2]))
 
         stored = np.asarray(swept.layers[1].state.precision)
         if feedforward_uncertainty:
@@ -2421,8 +2474,8 @@ def test_weight_learning_reads_the_factorised_posterior_of_the_parents(
 
 
 @pytest.mark.parametrize("gradient", ["variational", "backprop"])
-def test_variational_and_backprop_are_online_kronecker_gradients(gradient):
-    """Neither is a learning kind of its own, and Kronecker batches reject both."""
+def test_variational_and_backprop_are_kronecker_gradients(gradient):
+    """Neither is a learning kind of its own, and batches take the variational one."""
     net = (
         DeepNetwork(coupling_fn=jax.nn.leaky_relu)
         .add_layer(size=2)
@@ -2438,10 +2491,19 @@ def test_variational_and_backprop_are_online_kronecker_gradients(gradient):
         np.isfinite(np.asarray(layer.weights_mean)).all()
         for layer in net.state.layers[1:]
     )
-    with pytest.raises(NotImplementedError, match="online learning"):
+    if gradient == "backprop":
+        with pytest.raises(NotImplementedError, match="online learning"):
+            net.batch_update(
+                x, y, learning_kind="kronecker", learning_kwargs={"gradient": gradient}
+            )
+    else:
+        before = [np.asarray(layer.weights_mean) for layer in net.state.layers[1:]]
         net.batch_update(
             x, y, learning_kind="kronecker", learning_kwargs={"gradient": gradient}
         )
+        after = [np.asarray(layer.weights_mean) for layer in net.state.layers[1:]]
+        assert all(np.isfinite(a).all() for a in after)
+        assert any(not np.allclose(a, b) for a, b in zip(after, before))
 
 
 def _leaky(x):
@@ -2705,8 +2767,8 @@ def test_kronecker_step_is_the_preconditioned_gradient_in_its_trust_region():
 def test_kronecker_learning():
     """``fit`` trains with the Kronecker rule and keeps its factors across calls.
 
-    ``batch_update`` defaults to the precision-weighted gradient, the only one batch
-    learning accepts, and refuses the variational gradient.
+    ``batch_update`` defaults to the precision-weighted gradient and refuses the
+    backprop gradient.
     """
     net = (
         DeepNetwork(coupling_fn=jax.nn.leaky_relu, feedforward_uncertainty=True)
@@ -2747,7 +2809,7 @@ def test_kronecker_learning():
             x,
             y,
             learning_kind="kronecker",
-            learning_kwargs={"gradient": "variational"},
+            learning_kwargs={"gradient": "backprop"},
         )
 
 
@@ -2772,9 +2834,10 @@ def test_kronecker_requirements():
         _one_to_one_network().install_kronecker_belief()
 
 
-def test_kronecker_batch_of_one_is_the_online_step():
+@pytest.mark.parametrize("gradient", ["precision_weighted", "variational"])
+def test_kronecker_batch_of_one_is_the_online_step(gradient):
     """A batch of one sample advances weights and factors as the online step does."""
-    settings = {"gradient": "precision_weighted", "memory": 4.0, "trust_region": 1e9}
+    settings = {"gradient": gradient, "memory": 4.0, "trust_region": 1e9}
 
     def build():
         net = (
@@ -2842,13 +2905,190 @@ def test_kronecker_batch_factors_average_the_active_samples():
     np.testing.assert_allclose(
         net.state.layers[1].weights_input_factor, h.T @ h / 3, rtol=1e-5, atol=1e-7
     )
-    with pytest.raises(NotImplementedError, match="online learning"):
-        net.batch_update(
-            x,
-            jnp.asarray(y),
-            learning_kind="kronecker",
-            learning_kwargs={"gradient": "variational"},
+
+
+def test_kronecker_batch_variational_gradient_averages_the_samples():
+    """The batch step descends the mean of the variational gradients of its samples.
+
+    The mean runs over every sample of the batch, with a sample whose observation
+    equals the prediction of the network counting for zero: its gradient would
+    otherwise shrink the weights by the variances of its hidden units, with no
+    prediction error. The factors take the mean over the active samples.
+    """
+    from pyhgf.updates.vectorised.learning import (
+        kronecker_increment_vectors,
+        resolve_kronecker_settings,
+        vectorised_kronecker_update,
+    )
+
+    kwargs = {"gradient": "variational", "memory": 4.0}
+    net = (
+        DeepNetwork(coupling_fn=jax.nn.leaky_relu, feedforward_uncertainty=True)
+        .add_layer(size=2, volatility_parent=False)
+        .add_layer(size=3, volatility_parent=False)
+        .add_layer(size=2, volatility_parent=False)
+    )
+    net = net.weight_initialisation("he", key=jax.random.key(3))
+    net.install_kronecker_belief()
+    x = jnp.array([[0.4, -1.2], [1.1, 0.2], [-0.5, 0.9]])
+    y = np.array([[0.7, -0.3], [0.0, 0.0], [-0.2, 0.6]])
+    y[1] = np.asarray(net.predict(x))[1]  # an inactive sample: no error
+    y = jnp.asarray(y)
+    active = [0, 2]
+
+    template = net.state
+    swept = [update_sweep(prediction_sweep(template, x[i]), y[i]) for i in active]
+    gradients = [_variational_gradients(sample) for sample in swept]
+    mean_gradients = (None,) + tuple(
+        sum(sample[i] for sample in gradients) / x.shape[0]
+        for i in range(1, len(template.layers))
+    )
+    vectors = jax.tree_util.tree_map(
+        lambda *arrays: jnp.stack(arrays),
+        *[kronecker_increment_vectors(sample) for sample in swept],
+    )
+    expected = vectorised_kronecker_update(
+        template,
+        mean_gradients,
+        resolve_kronecker_settings(kwargs, batch=True),
+        vectors,
+        jnp.full(len(active), 1.0 / len(active)),
+    )
+
+    net.batch_update(x, y, learning_kind="kronecker", learning_kwargs=kwargs)
+    for a, b, before in zip(
+        net.state.layers[1:], expected.layers[1:], template.layers[1:]
+    ):
+        np.testing.assert_allclose(a.weights_mean, b.weights_mean, rtol=1e-5, atol=1e-7)
+        np.testing.assert_allclose(
+            a.weights_input_factor, b.weights_input_factor, rtol=1e-5, atol=1e-7
         )
+        assert not np.allclose(a.weights_mean, before.weights_mean)
+
+
+@pytest.mark.parametrize("coupling_moments", ["taylor", "exact"])
+def test_kronecker_learning_reads_the_coupling_moments_of_the_sweeps(coupling_moments):
+    r"""The increments and the variational gradient linearise as the sweeps do.
+
+    The activations and the variances that the Kronecker-factored weight belief and
+    the variational gradient read are those of the linear function that replaces the
+    coupling function under the posterior belief of each parent: with the exact
+    coupling moments, :math:`\mathbb{E}[g(x_b)]` and :math:`\mathrm{Var}[g(x_b)]`,
+    which differ from the first-order expansion at the posterior mean.
+    """
+    from pyhgf.coupling import Coupling
+    from pyhgf.updates.vectorised.learning import (
+        factorised_posterior_precisions,
+        kronecker_increment_vectors,
+        variational_gradient_vectors,
+    )
+
+    jax.config.update("jax_enable_x64", True)
+    try:
+        net = (
+            DeepNetwork(
+                coupling_fn=jax.nn.leaky_relu,
+                feedforward_uncertainty=True,
+                coupling_moments=coupling_moments,
+            )
+            .add_layer(size=2, volatility_parent=False)
+            .add_layer(size=3, volatility_parent=False)
+            .add_layer(size=2, volatility_parent=False)
+        )
+        net = net.weight_initialisation("he", key=jax.random.key(3))
+        x, y = jnp.array([0.04, -0.12]), jnp.array([0.7, -0.3])
+        swept = update_sweep(prediction_sweep(net.state, x), y)
+        observed, hidden = swept.layers[0], swept.layers[1]
+
+        precision = factorised_posterior_precisions(swept)[1]
+        value, slope, residual = Coupling.from_callable(jax.nn.leaky_relu).linearise(
+            hidden.state.mean, 1.0 / precision, coupling_moments
+        )
+        variance = slope**2 / precision + residual
+        taylor = jax.nn.leaky_relu(hidden.state.mean)
+        if coupling_moments == "exact":
+            assert not np.allclose(value, taylor, rtol=1e-3)
+            assert np.all(np.asarray(residual) > 0)
+        else:
+            np.testing.assert_allclose(value, taylor, rtol=1e-12)
+
+        _, _, activation, spread = kronecker_increment_vectors(swept)[1]
+        np.testing.assert_allclose(activation, np.append(value, 1.0), rtol=1e-10)
+        np.testing.assert_allclose(spread, np.append(variance, 0.0), rtol=1e-10)
+
+        weights = hidden.weights_mean
+        noise, coupled, shrink, coupled_variance = variational_gradient_vectors(
+            parent_state=hidden.state,
+            child_state=observed.state,
+            weights=weights,
+            coupling_fn=hidden.coupling_fn,
+            parent_has_constant=hidden.add_constant_input,
+            child_is_input_layer=True,
+            parent_precision=precision,
+            coupling_moments=coupling_moments,
+        )
+        np.testing.assert_allclose(coupled, activation, rtol=1e-10)
+        np.testing.assert_allclose(coupled_variance, spread, rtol=1e-10)
+        conditional = np.asarray(observed.state.conditional_expected_precision)
+        np.testing.assert_allclose(shrink, conditional, rtol=1e-10)
+        np.testing.assert_allclose(
+            noise,
+            conditional * (np.asarray(y) - np.asarray(weights) @ np.append(value, 1.0)),
+            rtol=1e-8,
+        )
+        np.testing.assert_allclose(
+            _variational_gradients(swept)[1],
+            -(
+                np.outer(noise, coupled)
+                - np.asarray(weights) * np.outer(shrink, coupled_variance)
+            ),
+            rtol=1e-10,
+        )
+    finally:
+        jax.config.update("jax_enable_x64", False)
+
+
+def test_kronecker_variational_gradient_warns_under_mean_field_updates():
+    """The variational gradient of the Kronecker belief warns under mean-field updates.
+
+    The mean-field posterior has no covariance between layers, so the gradient shrinks
+    each weight by the conditional expected precision of its child. The warning is
+    raised by online and batch learning, and neither under the relaxed updates nor for
+    another gradient.
+    """
+    import warnings
+
+    x = jnp.array([[0.2, -0.5], [1.3, 0.8]])
+    y = jnp.array([[0.6, 0.1], [-0.3, 0.4]])
+
+    def build(mean_field_updates):
+        return (
+            DeepNetwork(
+                coupling_fn=jax.nn.leaky_relu, mean_field_updates=mean_field_updates
+            )
+            .add_layer(size=2)
+            .add_layer(size=3)
+            .add_layer(size=2)
+        )
+
+    variational = {"gradient": "variational"}
+    with pytest.warns(UserWarning, match="under mean_field_updates"):
+        build(True).fit(x, y, learning_kind="kronecker", check_gradient_health=False)
+    with pytest.warns(UserWarning, match="under mean_field_updates"):
+        build(True).batch_update(
+            x, y, learning_kind="kronecker", learning_kwargs=variational
+        )
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message=".*under mean_field_updates.*")
+        build(False).fit(x, y, learning_kind="kronecker", check_gradient_health=False)
+        build(True).fit(
+            x,
+            y,
+            learning_kind="kronecker",
+            learning_kwargs={"gradient": "precision_weighted"},
+            check_gradient_health=False,
+        )
+        build(True).batch_update(x, y, learning_kind="kronecker")
 
 
 def test_kronecker_bias_correction_averages_the_increments():
@@ -3100,3 +3340,126 @@ def test_kronecker_replaces_factors_of_another_kind():
     layer = net.state.layers[1]
     np.testing.assert_array_equal(layer.weights_input_factor, np.eye(4))
     assert layer.weights_prior_precision is None
+
+
+@pytest.mark.parametrize(
+    ("bottom", "batch", "gradient", "anchored"),
+    [
+        ("volatile", False, "variational", False),
+        ("volatile", False, "backprop", True),
+        ("volatile", True, "precision_weighted", False),
+        ("categorical", False, "variational", True),
+        ("categorical", True, "variational", True),
+        ("categorical", True, "precision_weighted", False),
+    ],
+)
+def test_kronecker_layer_stack_learns_as_its_unrolled_layers(
+    bottom, batch, gradient, anchored
+):
+    r"""A ``LayerStack`` carries one belief per slice and learns as its unrolled layers.
+
+    The factors, the mass and the slow mean of a stack have a leading axis over its
+    slices, and slice :math:`k` holds the belief of the same layer added with
+    ``add_layer``. The stack sits on the observed layer, so the child of its slice 0
+    is a clamped layer: continuous, or categorical, whose output increment is a full
+    matrix where those of the other slices are diagonal. The trust region is shared
+    by the slices and by the layer above the stack.
+    """
+    rng = np.random.default_rng(0)
+    x = rng.normal(size=(12, 2))
+    y = np.eye(4)[rng.integers(0, 4, size=12)]
+    settings = {"gradient": gradient, "memory": 5.0}
+    if anchored:
+        settings.update(bias_correction=True, anchor=0.1, anchor_prior=2.0)
+    beliefs = []
+    jax.config.update("jax_enable_x64", True)
+    try:
+        for stacked in (True, False):
+            net = DeepNetwork(
+                coupling_fn=jax.nn.leaky_relu, feedforward_uncertainty=True
+            )
+            net.add_layer(size=4, kind=bottom, volatility_parent=False)
+            if stacked:
+                net.add_layer_stack([4] * 5, volatility_parent=False)
+            else:
+                for _ in range(5):
+                    net.add_layer(size=4, volatility_parent=False)
+            net.add_layer(size=2, volatility_parent=False)
+            net = net.weight_initialisation("he", key=jax.random.key(3))
+            assert stacked == any(
+                isinstance(layer, LayerStack) for layer in net.state.layers
+            )
+            start = [np.asarray(layer.weights_mean) for layer in net.state.layers[1:]]
+            if batch:
+                for first in range(0, 12, 4):
+                    net.batch_update(
+                        x[first : first + 4],
+                        y[first : first + 4],
+                        learning_kind="kronecker",
+                        learning_kwargs=settings,
+                        update_precisions=False,
+                    )
+            else:
+                net.fit(
+                    x,
+                    y,
+                    learning_kind="kronecker",
+                    learning_kwargs=settings,
+                    check_gradient_health=False,
+                )
+            rows = []
+            for layer, initial in zip(net.state.layers[1:], start):
+                assert not np.allclose(layer.weights_mean, initial)
+                assert layer.weights_prior_precision is None
+                fields = [
+                    layer.weights_mean,
+                    layer.weights_output_factor,
+                    layer.weights_input_factor,
+                ]
+                if anchored:
+                    fields += [layer.weights_factor_mass, layer.weights_anchor_mean]
+                else:
+                    assert layer.weights_factor_mass is None
+                    assert layer.weights_anchor_mean is None
+                if isinstance(layer, LayerStack):
+                    assert layer.weights_output_factor.shape == (5, 4, 4)
+                    assert layer.weights_input_factor.shape == (5, 5, 5)
+                    if anchored:
+                        assert layer.weights_factor_mass.shape == (5,)
+                        assert layer.weights_anchor_mean.shape == (5, 4, 5)
+                    rows.extend(zip(*fields))
+                else:
+                    rows.append(fields)
+            beliefs.append([[np.asarray(field) for field in row] for row in rows])
+
+        # The belief of another kind replaces that of every slice.
+        net = DeepNetwork().add_layer(size=4).add_layer_stack([4] * 5).add_layer(size=2)
+        net.install_kronecker_belief(bias_correction=True, anchor=True)
+        net.install_kalman_belief(prior_precision=2.0)
+        stack = net.state.layers[1]
+        assert isinstance(stack, LayerStack)
+        np.testing.assert_array_equal(stack.weights_prior_precision, np.full(5, 2.0))
+        assert stack.weights_factor_mass is None
+        assert stack.weights_anchor_mean is None
+        net.install_kronecker_belief()
+        stack = net.state.layers[1]
+        assert stack.weights_prior_precision is None
+        np.testing.assert_array_equal(
+            stack.weights_input_factor, np.broadcast_to(np.eye(5), (5, 5, 5))
+        )
+    finally:
+        jax.config.update("jax_enable_x64", False)
+
+    stacked, unrolled = beliefs
+    assert len(stacked) == len(unrolled) == 6
+    for row, reference in zip(stacked, unrolled):
+        for field, expected in zip(row, reference):
+            assert np.isfinite(field).all()
+            np.testing.assert_allclose(field, expected, rtol=1e-8, atol=1e-12)
+    # Under a categorical layer the output factor of slice 0 is a full matrix, and
+    # those of the other slices stay diagonal.
+    off_diagonal = [
+        np.abs(row[1] - np.diag(np.diag(row[1]))).max() for row in stacked[:5]
+    ]
+    assert (off_diagonal[0] > 0) == (bottom == "categorical")
+    assert max(off_diagonal[1:]) == 0

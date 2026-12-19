@@ -374,13 +374,14 @@ def conv_block(
     learning_kind :
         Weight-gradient mode, forwarded to
         :class:`~pyhgf.model.hybrid.DeepNetworkAdapter`. Under
-        ``"synaptic_uncertainty"`` each weight also carries a belief whose
-        variance *is* the step size, so no ``optimiser`` is needed and the
-        kernel keeps learning without one.
+        ``"synaptic_uncertainty"`` each weight also carries a belief, and its
+        step is the posterior update of that belief, so no ``optimiser`` is
+        needed and the kernel keeps learning without one.
     learning_kwargs :
         Settings of the learning rule, used by
         ``learning_kind="synaptic_uncertainty"``, which requires at least
-        ``{"window": N}``.
+        ``{"window": N}`` (see
+        :func:`pyhgf.updates.vectorised.learning.synaptic_uncertainty.resolve_synaptic_uncertainty_settings`).
     update_precisions :
         Whether the kernel's precision state adapts across batches. Defaults to
         False, the setting used for exact comparisons against backpropagation.

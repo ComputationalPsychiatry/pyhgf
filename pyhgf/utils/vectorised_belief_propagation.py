@@ -41,9 +41,11 @@ from pyhgf.updates.vectorised.continuous import (
 from pyhgf.updates.vectorised.elements import (
     _child_view,
     _integrates_other_parents,
+    _map_stack_slices,
     _stack_slice,
     _sweeps_reach_top,
     _volatile_coupling_moments,
+    _weights_variance,
 )
 
 # The weight-learning steps the sweeps below dispatch to.
@@ -54,7 +56,6 @@ from pyhgf.updates.vectorised.learning.backprop import (
 from pyhgf.updates.vectorised.learning.factors import (
     _contract_factors,
     _gradient_matrix,
-    _importance_pair,
     _weight_quantities,
 )
 from pyhgf.updates.vectorised.learning.kalman import (
@@ -71,10 +72,12 @@ from pyhgf.updates.vectorised.learning.optimiser import _apply_weight_updates
 from pyhgf.updates.vectorised.learning.synaptic_uncertainty import (
     SynapticUncertaintySettings,
     _apply_synaptic_uncertainty_updates,
+    synaptic_uncertainty_vectors,
 )
 from pyhgf.updates.vectorised.learning.variational import (
     VARIATIONAL_KIND,
     factorised_posterior_precisions,
+    variational_gradient_vectors,
     vectorised_variational_gradient,
 )
 from pyhgf.updates.vectorised.volatile import (
@@ -108,8 +111,14 @@ def _predict_layer_from_parent(
     predict_precision: bool = True,
     feedforward_uncertainty: bool = False,
     coupling_moments: str = "taylor",
+    parent_weights_variance=None,
 ):
-    """Predict a single ``Layer`` child from a parent view."""
+    """Predict a single ``Layer`` child from a parent view.
+
+    ``parent_weights_variance`` holds the variances of ``parent_weights`` under a weight
+    belief, which a volatile child adds to its predicted variance. A binary or a
+    categorical child is predicted from the means of the weights alone.
+    """
     if child.kind == "binary":
         new_state = vectorised_binary_prediction(
             child_state=child.state,
@@ -143,6 +152,7 @@ def _predict_layer_from_parent(
             predict_precision=predict_precision,
             feedforward_uncertainty=feedforward_uncertainty,
             coupling_moments=coupling_moments,
+            weights_variance=parent_weights_variance,
         )
     return dataclasses.replace(child, state=new_state)
 
@@ -158,6 +168,7 @@ def _predict_stack_from_parent(
     predict_precision: bool = True,
     feedforward_uncertainty: bool = False,
     coupling_moments: str = "taylor",
+    parent_weights_variance=None,
 ):
     """Top-down sweep over a ``LayerStack``.
 
@@ -168,6 +179,10 @@ def _predict_stack_from_parent(
     Scan step: predict slice ``k`` from slice ``k+1`` for ``k = N-2 ... 0`` using
     ``stack.weights_mean[k+1]`` and the stack's own coupling function and bias.
     The scan runs in reverse so the carry threads top-to-bottom through the stack.
+
+    Under a weight belief, every slice adds the variance of the weights that predict
+    it to its predicted variance: ``parent_weights_variance`` for the topmost slice,
+    and the variances of the stack's own weights for the slices below.
     """
     top_slice_state, top_slice_params, _ = _stack_slice(stack, -1)
     new_top_state = vectorised_layer_prediction(
@@ -183,6 +198,7 @@ def _predict_stack_from_parent(
         predict_precision=predict_precision,
         feedforward_uncertainty=feedforward_uncertainty,
         coupling_moments=coupling_moments,
+        weights_variance=parent_weights_variance,
     )
 
     # xs: per-iteration data for predicting slices N-2 ... 0 from the slice above.
@@ -194,9 +210,13 @@ def _predict_stack_from_parent(
     xs_child_state = jax.tree_util.tree_map(lambda x: x[: n - 1], stack.state)
     xs_child_params = jax.tree_util.tree_map(lambda x: x[: n - 1], stack.params)
     xs_parent_weights = stack.weights_mean[1:]  # shape (n-1, ...)
+    # Variances of those weights under a weight belief; ``None`` is an empty pytree,
+    # which the scan passes through unchanged.
+    stack_variance = _weights_variance(stack)
+    xs_parent_variance = None if stack_variance is None else stack_variance[1:]
 
     def body(parent_state_carry, k_data):
-        child_state, child_params, parent_weights_k = k_data
+        child_state, child_params, parent_weights_k, parent_variance_k = k_data
         new_child_state = vectorised_layer_prediction(
             child_state=child_state,
             parent_state=parent_state_carry,
@@ -210,13 +230,14 @@ def _predict_stack_from_parent(
             predict_precision=predict_precision,
             feedforward_uncertainty=feedforward_uncertainty,
             coupling_moments=coupling_moments,
+            weights_variance=parent_variance_k,
         )
         return new_child_state, new_child_state
 
     _, new_states_below = jax.lax.scan(
         body,
         init=new_top_state,
-        xs=(xs_child_state, xs_child_params, xs_parent_weights),
+        xs=(xs_child_state, xs_child_params, xs_parent_weights, xs_parent_variance),
         reverse=True,
     )
 
@@ -245,8 +266,12 @@ def _topdown_predict(
     Either element can be a ``Layer`` or a ``LayerStack``.
     """
     # A LayerStack predicts the child below through its bottommost slice.
+    # The variances of the weights that predict the child, under a weight belief.
+    parent_variance = _weights_variance(parent_elem)
     if isinstance(parent_elem, LayerStack):
         parent_state, _, parent_weights = _stack_slice(parent_elem, 0)
+        if parent_variance is not None:
+            parent_variance = parent_variance[0]
     else:
         parent_state, parent_weights = parent_elem.state, parent_elem.weights_mean
     parent_coupling_fn = parent_elem.coupling_fn
@@ -263,6 +288,7 @@ def _topdown_predict(
             predict_precision=predict_precision,
             feedforward_uncertainty=feedforward_uncertainty,
             coupling_moments=coupling_moments,
+            parent_weights_variance=parent_variance,
         )
     return _predict_layer_from_parent(
         child_elem,
@@ -275,6 +301,7 @@ def _topdown_predict(
         predict_precision=predict_precision,
         feedforward_uncertainty=feedforward_uncertainty,
         coupling_moments=coupling_moments,
+        parent_weights_variance=parent_variance,
     )
 
 
@@ -1076,9 +1103,12 @@ def _learn_sweep(
     ``weights_mean`` on every element that has them, by one optimiser step unless
     ``belief_settings`` names a weight belief. With
     :class:`~pyhgf.updates.vectorised.learning.synaptic_uncertainty.SynapticUncertaintySettings`
-    the weight-belief rule runs: the gradients are formed from ``learning_kind``, the
-    importance increments alongside them, and both the means and the precisions
-    advance. With :class:`~pyhgf.updates.vectorised.learning.kronecker.KroneckerSettings`
+    the weight-belief rule runs
+    (:func:`~pyhgf.updates.vectorised.learning.synaptic_uncertainty.resolve_synaptic_uncertainty_settings`),
+    with the sample as a batch of one: it reads its own vectors from the layers
+    (:func:`~pyhgf.updates.vectorised.learning.synaptic_uncertainty.synaptic_uncertainty_vectors`),
+    ``learning_kind`` is not used, and both the means and the precisions of the
+    weights advance. With :class:`~pyhgf.updates.vectorised.learning.kronecker.KroneckerSettings`
     the Kronecker-factored weight belief runs
     (:func:`~pyhgf.updates.vectorised.learning.kronecker.vectorised_kronecker_update`)
     on the gradient of ``learning_kind``, with the sample as a batch of one. Its
@@ -1104,6 +1134,13 @@ def _learn_sweep(
         return vectorised_kalman_update(
             network, belief_settings, vectors, one, one
         ), opt_state
+    if isinstance(belief_settings, SynapticUncertaintySettings):
+        vectors = jax.tree_util.tree_map(
+            lambda a: a[None], synaptic_uncertainty_vectors(network)
+        )
+        return _apply_synaptic_uncertainty_updates(
+            network, vectors, jnp.ones((1,)), belief_settings
+        ), opt_state
     if isinstance(belief_settings, KroneckerSettings):
         elements = network.layers
         if learning_kind == VARIATIONAL_KIND:
@@ -1111,19 +1148,44 @@ def _learn_sweep(
             variational: list = [None]
             for i in range(1, len(elements)):
                 parent = elements[i]
-                child_state, _, child_is_input_layer = _child_view(elements[i - 1])
-                variational.append(
-                    vectorised_variational_gradient(
-                        parent_state=parent.state,
+
+                def matrix_gradient(
+                    parent_state,
+                    weights,
+                    child_state,
+                    _,
+                    child_is_input_layer,
+                    precision,
+                    parent=parent,
+                ):
+                    return vectorised_variational_gradient(
+                        parent_state=parent_state,
                         child_state=child_state,
-                        weights=parent.weights_mean,
+                        weights=weights,
                         coupling_fn=parent.coupling_fn,
                         parent_has_constant=parent.add_constant_input,
                         child_is_input_layer=child_is_input_layer,
                         mean_field_updates=network.mean_field_updates,
-                        parent_precision=precisions[i],
+                        parent_precision=precision,
+                        coupling_moments=_volatile_coupling_moments(network),
                     )
-                )
+
+                if isinstance(parent, LayerStack):
+                    # One gradient per slice, each read with the child of its slice.
+                    variational.append(
+                        _map_stack_slices(
+                            parent, elements[i - 1], matrix_gradient, precisions[i]
+                        )
+                    )
+                else:
+                    variational.append(
+                        matrix_gradient(
+                            parent.state,
+                            parent.weights_mean,
+                            *_child_view(elements[i - 1]),
+                            precisions[i],
+                        )
+                    )
             grads: tuple = tuple(variational)
         elif learning_kind == BACKPROP_KIND:
             grads = vectorised_backprop_gradient(network)
@@ -1138,14 +1200,10 @@ def _learn_sweep(
             network, grads, belief_settings, vectors, jnp.ones((1,))
         )
         return new_network, opt_state
-    factors = _weight_quantities(network, learning_kind)
-    grads = tuple(_gradient_matrix(f) for f in factors)
-    if belief_settings is None:
-        return _apply_weight_updates(network, grads, opt_state, optimiser)
-    importance = tuple(_importance_pair(f) for f in factors)
-    return _apply_synaptic_uncertainty_updates(
-        network, grads, importance, belief_settings
-    ), opt_state
+    grads = tuple(
+        _gradient_matrix(f) for f in _weight_quantities(network, learning_kind)
+    )
+    return _apply_weight_updates(network, grads, opt_state, optimiser)
 
 
 @eqx.filter_jit
@@ -1243,11 +1301,13 @@ def carry_precisions(network: VectorisedNetwork) -> VectorisedNetwork:
 
     With the exact coupling moments (see :func:`_volatile_coupling_moments`), the
     value parents add a second variance to the prediction of a layer: the variance
-    :math:`V^{\mathrm{res}}_a` of the residuals of their linearised coupling
-    functions (``residual_variance``), which the prediction counts in the
-    conditional predicted variance :math:`1/\bar{\pi}_a`. The next prediction adds it
-    afresh too, so the layer carries the evidence on top of its predicted precision
-    without this variance,
+    of the residuals of their linearised coupling functions. Under a weight belief,
+    with ``predict_precision``, the incoming weights add their own variance (see
+    :func:`~pyhgf.updates.vectorised.volatile.prediction.vectorised_layer_prediction`).
+    The prediction counts the sum :math:`V^{\mathrm{res}}_a` of the two
+    (``residual_variance``) in the conditional predicted variance
+    :math:`1/\bar{\pi}_a`. The next prediction adds it afresh too, so the layer
+    carries the evidence on top of its predicted precision without this variance,
 
     .. math::
 
@@ -1259,10 +1319,18 @@ def carry_precisions(network: VectorisedNetwork) -> VectorisedNetwork:
     left as it is: its precision is the precision of its observation noise, which
     is not carried.
     """
-    if network.carry_precision and not network.feedforward_uncertainty:
+    # Whether the prediction added the variance of the weights of a weight belief.
+    weights_vary = network.predict_precision and any(
+        elem.weights_precision_delta is not None for elem in network.layers
+    )
+    if (
+        network.carry_precision
+        and not network.feedforward_uncertainty
+        and not weights_vary
+    ):
         return network
 
-    exact_moments = _volatile_coupling_moments(network) == "exact"
+    afresh = weights_vary or _volatile_coupling_moments(network) == "exact"
     new_elements = []
     for elem in network.layers:
         if elem.kind != "volatile":
@@ -1272,13 +1340,11 @@ def carry_precisions(network: VectorisedNetwork) -> VectorisedNetwork:
         if network.carry_precision:
             conditional = state.conditional_expected_precision
             is_input_layer = isinstance(elem, Layer) and elem.is_input_layer
-            if (
-                exact_moments
-                and not is_input_layer
-                and state.residual_variance is not None
-            ):
-                # Predicted precision of the layer without the residual variance of
-                # the linearised coupling functions of its value parents.
+            if afresh and not is_input_layer and state.residual_variance is not None:
+                # Predicted precision of the layer without the variance that the
+                # next prediction adds afresh: the residuals of the linearised
+                # coupling functions of its value parents and the variance of its
+                # incoming weights.
                 conditional = 1.0 / jnp.maximum(
                     1.0 / conditional - state.residual_variance,
                     1.0 / network.max_posterior_precision,
@@ -1419,7 +1485,15 @@ def _batch_step(
     optimiser :
         Optax optimiser for the weight step. ``None`` freezes the weights.
     learning_kind :
-        Weight-gradient mode.
+        Weight-gradient mode. ``"variational"`` is the mean over the batch of the
+        gradient of
+        :func:`~pyhgf.updates.vectorised.learning.variational.vectorised_variational_gradient`,
+        formed from the sums over the samples of the two outer products of
+        :func:`~pyhgf.updates.vectorised.learning.variational.variational_gradient_vectors`.
+        It counts the active samples only, those whose observed layer carries a
+        non-zero prediction error: the term that shrinks the weights by the
+        variances of the parents does not vanish with the prediction error, and a
+        sample without one moves no weight. ``"backprop"`` is not available.
     update_precisions :
         Whether to carry the batch-averaged precision increments into the
         returned network.
@@ -1450,10 +1524,15 @@ def _batch_step(
         already run is not repeated. ``x`` is ignored in that case.
     belief_settings :
         When given, the weight belief these settings describe runs in place of
-        ``optimiser``, on the batch-mean gradient of ``learning_kind``, and the
-        optimiser state is left untouched. Under the weight-belief rule (see
+        ``optimiser`` and the optimiser state is left untouched. Under the
+        weight-belief rule (see
         :func:`pyhgf.updates.vectorised.learning.synaptic_uncertainty.resolve_synaptic_uncertainty_settings`)
-        each element's mean and accumulated precision advance together. Under the
+        every sample is one observation: the mean and the accumulated precision of
+        each element advance together, by the sums over the samples of the gradients
+        and the curvatures that
+        :func:`~pyhgf.updates.vectorised.learning.synaptic_uncertainty.synaptic_uncertainty_vectors`
+        reads, each weighted by ``sample_weight`` where it is given, and
+        ``learning_kind`` is not used. Under the
         Kronecker-factored weight belief (see
         :func:`pyhgf.updates.vectorised.learning.kronecker.resolve_kronecker_settings`)
         the two factors mix in, as one increment per batch, the mean over the batch of
@@ -1481,20 +1560,13 @@ def _batch_step(
         built (see :func:`pyhgf.model.conv.conv_block`, which passes the patch
         count).
 
-        Both halves of the step are rescaled, so the weight-belief rule of
-        ``synaptic_uncertainty`` stays internally consistent: the gradient because
-        the chain rule sums a shared weight's uses, and the importance because the
-        curvature those uses impose accumulates the same way. Rescaling only the
-        gradient would move the mean ``k`` times faster while the belief tightened
-        at the one-use rate, leaving a step ``k`` times too large once accumulated
-        curvature dominates the prior.
-
-        The importance half carries a modelling assumption the gradient half does
-        not. Summing the gradient over uses is the chain rule; summing curvature
-        over them treats the ``k`` uses as independent observations, which
-        overlapping convolution patches are not. Where that matters, the same
-        correction can be had with a smaller ``k``. Under the Kronecker-factored weight
-        belief, the output increment is multiplied by ``k``, as the gradient is.
+        The weight-belief rule of ``synaptic_uncertainty`` does not read it: the
+        rule sums the gradients and the curvatures over the rows of the batch, and
+        the uses of a shared weight are rows. Summing the gradient over the uses is
+        the chain rule; summing the curvature over them treats the ``k`` uses as
+        independent observations, which overlapping convolution patches are not.
+        Under the Kronecker-factored weight belief, the output increment is
+        multiplied by ``k``, as the gradient is.
     trust_region_scale :
         Multiplies the trust region :math:`\kappa` of the Kronecker-factored weight
         belief for this step (see
@@ -1518,33 +1590,90 @@ def _batch_step(
         ``(batch, n_input_features)``: the messages a caller passes to
         whatever sits behind this network.
     """
-    if learning_kind in (VARIATIONAL_KIND, BACKPROP_KIND):
+    if learning_kind == BACKPROP_KIND:
         raise NotImplementedError(
             f"The {learning_kind!r} gradient is available in online learning (fit) "
-            "only: it is not a product of two per-sample vectors, which is what the "
+            "only: it is not a product of per-sample vectors, which is what the "
             "batch average contracts. With learning_kind='kronecker', set "
-            "learning_kwargs={'gradient': 'precision_weighted'} for batch learning."
+            "learning_kwargs={'gradient': 'precision_weighted'} or "
+            "{'gradient': 'variational'} for batch learning."
         )
     learns = optimiser is not None or belief_settings is not None
     kalman = isinstance(belief_settings, KalmanSettings)
+    synaptic = isinstance(belief_settings, SynapticUncertaintySettings)
 
-    # Each sample contributes only its two gradient factors (small vectors);
-    # the batch-mean gradient is then one contraction per weight matrix. This
-    # avoids materialising one weight-matrix-sized gradient per sample under
-    # vmap: the same arithmetic, a batch factor less memory traffic. Every
-    # gradient kind accepted here is separable. The Kronecker factors are
-    # contracted from per-sample vectors in the same way.
+    # Each sample contributes only its gradient factors (small vectors); the
+    # batch-mean gradient is then one contraction per weight matrix, or two for the
+    # variational gradient. This avoids materialising one weight-matrix-sized
+    # gradient per sample under vmap: the same arithmetic, a batch factor less
+    # memory traffic. Every gradient kind accepted here is a sum of outer products
+    # of per-sample vectors. The Kronecker factors are contracted from per-sample
+    # vectors in the same way.
     def finish_sample(swept: VectorisedNetwork, yi):
         updated = _update_sweep(swept, yi, time_step=time_step)
+        observed = updated.layers[0].state
+        active = jnp.any(observed.mean != observed.expected_mean).astype(
+            observed.mean.dtype
+        )
         factors = None
-        if learns and not kalman:
+        if synaptic:
+            # The vectors of every weight matrix, which the rule reads in place of
+            # a gradient.
+            factors = synaptic_uncertainty_vectors(updated)
+        elif learns and not kalman and learning_kind == VARIATIONAL_KIND:
+            # The four vectors of every weight matrix, those of the children set to
+            # zero for a sample whose observed layer carries no prediction error.
+            elements = updated.layers
+            precisions = factorised_posterior_precisions(updated)
+            vectors: list = [None]
+            for i in range(1, len(elements)):
+                parent = elements[i]
+
+                def matrix_vectors(
+                    parent_state,
+                    matrix,
+                    child_state,
+                    _,
+                    child_is_input_layer,
+                    precision,
+                    parent=parent,
+                ):
+                    return variational_gradient_vectors(
+                        parent_state=parent_state,
+                        child_state=child_state,
+                        weights=matrix,
+                        coupling_fn=parent.coupling_fn,
+                        parent_has_constant=parent.add_constant_input,
+                        child_is_input_layer=child_is_input_layer,
+                        mean_field_updates=updated.mean_field_updates,
+                        parent_precision=precision,
+                        coupling_moments=_volatile_coupling_moments(updated),
+                    )
+
+                if isinstance(parent, LayerStack):
+                    # The vectors of every slice, each read with the child of its
+                    # slice, along a leading axis over the slices.
+                    residual, activation, shrink, variance = _map_stack_slices(
+                        parent, elements[i - 1], matrix_vectors, precisions[i]
+                    )
+                else:
+                    residual, activation, shrink, variance = matrix_vectors(
+                        parent.state,
+                        parent.weights_mean,
+                        *_child_view(elements[i - 1]),
+                        precisions[i],
+                    )
+                vectors.append((
+                    active * residual,
+                    activation,
+                    active * shrink,
+                    variance,
+                ))
+            factors = tuple(vectors)
+        elif learns and not kalman:
             factors = _weight_quantities(updated, learning_kind)
         kronecker = None
         if isinstance(belief_settings, (KroneckerSettings, KalmanSettings)):
-            observed = updated.layers[0].state
-            active = jnp.any(observed.mean != observed.expected_mean).astype(
-                observed.mean.dtype
-            )
             kronecker = (
                 kalman_increment_vectors(updated, belief_settings.curvature)
                 if isinstance(belief_settings, KalmanSettings)
@@ -1606,11 +1735,33 @@ def _batch_step(
             weight_reuse=weight_reuse,
             trust_region_scale=trust_region_scale,
         )
+    elif isinstance(belief_settings, SynapticUncertaintySettings):
+        # Every sample is one observation: the rule sums the gradients and the
+        # curvatures over the samples, each weighted by its sample weight. The rows
+        # of a weight matrix that is applied several times per sample are summed
+        # with them, so weight_reuse is not read.
+        new_network = _apply_synaptic_uncertainty_updates(
+            new_network,
+            factors,
+            jnp.ones(y.shape[0]) if sample_weight is None else sample_weight,
+            belief_settings,
+        )
     elif learns:
         # A weight applied k times per sample sums the gradients and curvatures of
         # its k uses, so both contractions are scaled by weight_reuse.
         learning_weights = weights * weight_reuse
-        mean_grads = tuple(_contract_factors(f, learning_weights) for f in factors)
+        if learning_kind == VARIATIONAL_KIND:
+            # The descent gradient is minus the first outer product, plus the
+            # weights times the second one.
+            mean_grads = tuple(
+                None
+                if f is None
+                else elem.weights_mean * _contract_factors(f[2:], learning_weights)
+                - _contract_factors(f, learning_weights)
+                for f, elem in zip(factors, network.layers)
+            )
+        else:
+            mean_grads = tuple(_contract_factors(f, learning_weights) for f in factors)
         if isinstance(belief_settings, KroneckerSettings):
             vectors, active = kronecker
             # The factors mix in the mean over the active samples. A batch with no
@@ -1626,17 +1777,6 @@ def _batch_step(
                 mass / jnp.where(total > 0, total, 1.0),
                 weight_reuse=weight_reuse,
                 trust_region_scale=trust_region_scale,
-            )
-        elif belief_settings is not None:
-            importance = tuple(
-                _contract_factors(_importance_pair(f), learning_weights)
-                for f in factors
-            )
-            new_network = _apply_synaptic_uncertainty_updates(
-                new_network,
-                mean_grads,
-                importance,
-                belief_settings,
             )
         else:
             new_network, opt_state = _apply_weight_updates(

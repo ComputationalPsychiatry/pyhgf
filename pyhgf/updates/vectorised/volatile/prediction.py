@@ -104,6 +104,7 @@ def vectorised_layer_prediction(
     predict_precision: bool = True,
     feedforward_uncertainty: bool = False,
     coupling_moments: str = "taylor",
+    weights_variance: Optional[jnp.ndarray] = None,
 ) -> LayerState:
     r"""Predict expected mean/precision for all nodes in a volatile-node layer.
 
@@ -153,6 +154,31 @@ def vectorised_layer_prediction(
     The residual variance :math:`\sum_b \alpha_b^2 R_b` is stored in
     ``residual_variance``, so that the precision carried to the next sample can leave
     it out.
+
+    With ``weights_variance``, the coupling strengths are the means of Gaussian
+    beliefs, :math:`\alpha_b \sim \mathcal{N}(\mu_{\alpha_b}, \sigma^2_{\alpha_b})`,
+    independent of each other and of the value parents. The expected mean reads the
+    means :math:`\mu_{\alpha_b}`, as do the two variances above, and the product of
+    each coupling strength with the coupled activation of its parent adds
+
+    .. math::
+
+        V^{\alpha}_a = \sum_b \sigma^2_{\alpha_b} \, \mathbb{E}[g(x_b)^2],
+        \qquad
+        \mathbb{E}[g(x_b)^2] = \mathbb{E}[g(x_b)]^2 + \mathrm{Var}[g(x_b)],
+
+    to the conditional predicted variance :math:`1/\bar{\pi}_a^{(k)}`, and so to the
+    marginal one: the variance of a product of two independent Gaussian variables,
+    less the term :math:`\mu_{\alpha_b}^2 \mathrm{Var}[g(x_b)]` that the value
+    coupling already counts. :math:`\mathrm{Var}[g(x_b)]` is the variance that the
+    value parent propagates, :math:`(g'(\hat{\mu}_b))^2 / \hat{\pi}_b` or, with the
+    exact moments, :math:`A_b^2 / \hat{\pi}_b + R_b`; it is zero without
+    ``feedforward_uncertainty``, and for the constant input, whose activation is one.
+    An input layer takes :math:`1 / (1/\pi_a + V^{\alpha}_a)` for both predicted
+    precisions, so that the precision of its prediction carries the uncertainty of
+    the weights. :math:`V^{\alpha}_a` is added to ``residual_variance``: the next
+    prediction adds it afresh, so the precision carried to the next sample leaves it
+    out.
 
     Parameters
     ----------
@@ -215,6 +241,10 @@ def vectorised_layer_prediction(
         to the prior precision, and the effective precision is zeroed — mirroring
         the continuous-node treatment in
         :func:`pyhgf.updates.prediction.continuous.continuous_node_prediction`.
+    weights_variance :
+        The variances :math:`\sigma^2_{\alpha_b}` of the coupling strengths under a
+        weight belief, shape of *weights*, or ``None`` (default) for coupling
+        strengths that are known. Not read without ``predict_precision``.
 
     Returns
     -------
@@ -284,6 +314,10 @@ def vectorised_layer_prediction(
         # The slope A_j is g'(μ̂_j) (first-order Taylor expansion) or, with the exact
         # moments, E[g'(x_j)]. The constant-bias parent (if any) has infinite
         # precision and contributes zero.
+        # Second moment E[g_j²] of the coupled activation of each parent, which the
+        # variance of the weights multiplies. Without feedforward uncertainty the
+        # parents are known and it is the squared activation.
+        second_moment = coupled_parents**2
         if not feedforward_uncertainty:
             # No uncertainty is propagated by the value parents: the child's predicted
             # precision comes from its own prior and its own volatility parent alone,
@@ -311,6 +345,18 @@ def vectorised_layer_prediction(
             # class, whose drift the time step scales).
             per_parent_variance = g_prime**2 / parent_precision
             value_coupling_variance = jnp.matmul(weights**2, per_parent_variance)
+            second_moment = second_moment + per_parent_variance
+            if exact_moments:
+                second_moment = second_moment + residual
+
+        if weights_variance is not None:
+            # Variance of the weights: Σ_j Var[W_ij] · E[g_j²]. Like the residual of
+            # the linearised coupling function, it does not depend on the values of
+            # the parents, so it adds to the conditional variance and is stored with
+            # the variances that the next prediction adds afresh.
+            residual_variance = residual_variance + jnp.matmul(
+                weights_variance, second_moment
+            )
 
         # Precision: λ = 1 — the posterior variance is learned and carried across
         # trials, so carried_variance = λ²/π = 1/π. Split from the mean's λ = 0.
@@ -320,7 +366,7 @@ def vectorised_layer_prediction(
         # the exact moments, the residual of the linearised coupling function does
         # not depend on the parent's value and adds to the conditional variance.
         conditional_variance = carried_variance + predicted_volatility
-        if exact_moments:
+        if exact_moments or weights_variance is not None:
             conditional_variance = conditional_variance + residual_variance
         conditional_expected_precision = 1.0 / jnp.maximum(
             conditional_variance, MIN_PREDICTED_VARIANCE
@@ -351,9 +397,9 @@ def vectorised_layer_prediction(
     # there is no parent-uncertainty bleed-through to apply.
     if is_input_layer:
         expected_precision = child_state.precision
-        if exact_moments:
-            # The residual of the linearised coupling function adds to the variance
-            # of the observation noise.
+        if exact_moments or (predict_precision and weights_variance is not None):
+            # The residual of the linearised coupling function and the variance of
+            # the weights add to the variance of the observation noise.
             expected_precision = 1.0 / (1.0 / child_state.precision + residual_variance)
         conditional_expected_precision = expected_precision
         effective_precision = jnp.zeros_like(effective_precision)

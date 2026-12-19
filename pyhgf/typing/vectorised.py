@@ -52,12 +52,14 @@ class LayerState(eqx.Module):
     volatility_prediction_error :
         The volatility prediction error of the volatility level.
     residual_variance :
-        The variance of the residuals of the linearised coupling functions of the
-        value parents, which the prediction counts in the conditional predicted
-        variance :math:`1/\bar{\pi}_a` under ``coupling_moments="exact"`` (see
+        The variance that the prediction adds to the conditional predicted variance
+        :math:`1/\bar{\pi}_a` afresh at every sample: the variance of the residuals
+        of the linearised coupling functions of the value parents under
+        ``coupling_moments="exact"``, and the variance of the incoming weights when
+        they carry a belief (see
         :func:`pyhgf.updates.vectorised.volatile.prediction.vectorised_layer_prediction`).
-        It is zero under ``coupling_moments="taylor"``. The precision that a layer
-        carries to the next sample leaves it out (see
+        It is zero under ``coupling_moments="taylor"`` without a weight belief. The
+        precision that a layer carries to the next sample leaves it out (see
         :func:`pyhgf.utils.vectorised_belief_propagation.carry_precisions`).
         ``None`` on a state built without it stands for zero.
     """
@@ -271,6 +273,16 @@ class Layer(eqx.Module):
         precision **above the prior**, same shape. The delta over the prior is
         stored rather than the precision itself because it starts at zero, so a
         per-step increment far below the prior precision accumulates exactly.
+        ``None`` (default) when no such belief is installed.
+    weights_precision_prior :
+        Prior precision :math:`\pi_p` that ``weights_precision_delta`` is counted
+        from, a scalar, or ``None`` (default) when no such belief is installed. The
+        precision of each incoming weight is ``weights_precision_prior +
+        weights_precision_delta``. The prediction sweep reads its inverse as the
+        variance of the weight (see
+        :func:`pyhgf.updates.vectorised.volatile.prediction.vectorised_layer_prediction`),
+        and ``learning_kind="synaptic_uncertainty"`` updates it (see
+        :func:`pyhgf.updates.vectorised.learning.synaptic_uncertainty.resolve_synaptic_uncertainty_settings`).
     value_child_idx :
         Continuous layers only: index (into ``VectorisedNetwork.layers``) of the layer
         this layer is the *value parent* of, or ``None``. ``weights_mean`` then connects
@@ -332,6 +344,7 @@ class Layer(eqx.Module):
         static=True
     )  # "volatile" | "binary" | "categorical" | "continuous"
     weights_precision_delta: Optional[Array] = None
+    weights_precision_prior: Optional[Array] = None
     value_child_idx: Optional[int] = field(static=True, default=None)
     volatility_child_idx: Optional[int] = field(static=True, default=None)
     volatility_weights: Optional[Array] = None
@@ -394,6 +407,27 @@ class LayerStack(eqx.Module):
     #: or ``None`` when the stack carries no weight belief. Holds the precision_delta
     #: over the prior, exactly as :attr:`Layer.weights_precision_delta`.
     weights_precision_delta: Optional[Array] = None
+    #: The prior precision that ``weights_precision_delta`` is counted from, a scalar
+    #: shared by the slices, exactly as :attr:`Layer.weights_precision_prior`.
+    weights_precision_prior: Optional[Array] = None
+    #: The stacked output factors of a Kronecker-factored precision of the weights
+    #: (``learning_kind="kronecker"`` or ``"kalman"``), shape
+    #: ``(N, n_child, n_child)``, or ``None`` when the stack carries none. Slice ``k``
+    #: is the factor of ``weights_mean[k]``, as :attr:`Layer.weights_output_factor`.
+    weights_output_factor: Optional[Array] = None
+    #: The stacked input factors of the same precision, shape
+    #: ``(N, n_self[+1], n_self[+1])``, as :attr:`Layer.weights_input_factor`.
+    weights_input_factor: Optional[Array] = None
+    #: The mass of the bias-corrected Kronecker factors of each slice, shape ``(N,)``,
+    #: as :attr:`Layer.weights_factor_mass`.
+    weights_factor_mass: Optional[Array] = None
+    #: The stacked slow means of the Kronecker-factored weight belief, shape of
+    #: ``weights_mean``, as :attr:`Layer.weights_anchor_mean`.
+    weights_anchor_mean: Optional[Array] = None
+    #: The prior precision of the weights of each slice under
+    #: ``learning_kind="kalman"``, shape ``(N,)``, as
+    #: :attr:`Layer.weights_prior_precision`.
+    weights_prior_precision: Optional[Array] = None
 
 
 def stack_layers(layers: list) -> LayerStack:
@@ -473,6 +507,18 @@ def stack_layers(layers: list) -> LayerStack:
         if all(carries_belief)
         else None
     )
+    # The slices of a stack share one prior precision, since the stacked field is a
+    # scalar.
+    priors = (
+        {float(lay.weights_precision_prior) for lay in layers}
+        if all(carries_belief)
+        else set()
+    )
+    if len(priors) > 1:
+        raise ValueError(
+            "Cannot stack layers whose weight beliefs have different prior "
+            f"precisions: {sorted(priors)}."
+        )
 
     return LayerStack(
         state=stacked_state,
@@ -485,6 +531,9 @@ def stack_layers(layers: list) -> LayerStack:
         kind=first.kind,
         n_layers=len(layers),
         weights_precision_delta=stacked_precision,
+        weights_precision_prior=first.weights_precision_prior
+        if all(carries_belief)
+        else None,
     )
 
 

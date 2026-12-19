@@ -575,13 +575,12 @@ def test_weight_belief_rule_learns_without_any_optimiser():
     assert np.max(precision_3) > np.max(precision_1)
 
 
-def test_weight_reuse_scales_both_halves_of_the_belief_step():
-    """``weight_reuse`` reaches the importance increment, not only the gradient.
+def test_the_belief_step_sums_the_patches_whatever_the_reuse_count():
+    """The belief rule sums over the rows it is fed and does not read ``weight_reuse``.
 
-    A shared kernel applied at ``k`` positions accumulates ``k`` times the curvature per
-    sample, exactly as it accumulates ``k`` times the gradient. Scaling only the
-    gradient would move the mean ``k`` times faster while the belief tightened at the
-    one-use rate; both halves have to carry the factor.
+    A shared kernel applied at ``k`` positions is fed one row per patch, and the rule
+    sums the gradient and the curvature over the rows of the batch, so the uses of the
+    kernel are already counted.
     """
     rng = np.random.default_rng(15)
     kernel0 = jnp.asarray(rng.normal(size=(2, 1, 3, 3)) * 0.3)
@@ -591,9 +590,8 @@ def test_weight_reuse_scales_both_halves_of_the_belief_step():
     _, precision_1 = _belief_step(kernel0, bias0, 1.0, steps=1)
     delta_n, precision_n = _belief_step(kernel0, bias0, n_patches, steps=1)
 
-    # One step from a fresh install: the increment is the importance itself, so it
-    # scales exactly with the reuse count.
-    np.testing.assert_allclose(precision_n, precision_1 * n_patches, rtol=1e-3)
+    np.testing.assert_allclose(precision_n, precision_1, rtol=1e-6)
+    assert np.max(precision_1) > 0.0
     assert np.linalg.norm(delta_n) > 0.0
 
 

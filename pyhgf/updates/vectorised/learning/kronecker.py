@@ -19,8 +19,14 @@ import jax
 import jax.numpy as jnp
 import jax.scipy.linalg
 
+from pyhgf.coupling import Coupling
 from pyhgf.typing.vectorised import LayerStack, VectorisedNetwork
-from pyhgf.updates.vectorised.elements import _EPS, _child_view, _sweeps_reach_top
+from pyhgf.updates.vectorised.elements import (
+    _EPS,
+    _child_view,
+    _map_stack_slices,
+    _volatile_coupling_moments,
+)
 from pyhgf.updates.vectorised.learning.backprop import BACKPROP_KIND
 from pyhgf.updates.vectorised.learning.variational import (
     VARIATIONAL_KIND,
@@ -95,6 +101,14 @@ def resolve_kronecker_settings(
     \operatorname{diag}(1 / \pi_b)` the posterior covariance of the parent layer under
     a belief that factorises over its units, with the precisions :math:`\pi_b` of
     :func:`~pyhgf.updates.vectorised.learning.variational.factorised_posterior_precisions`.
+    :math:`Q` is the second moment of the coupled activations under that belief, with
+    :math:`g` replaced by a linear function under the belief of each parent
+    (:meth:`pyhgf.coupling.Coupling.linearise`). The expression above is the
+    first-order expansion at the posterior means. With the exact coupling moments
+    (see :func:`~pyhgf.updates.vectorised.elements._volatile_coupling_moments`),
+    :math:`\bar{g}` holds the means :math:`\mathbb{E}[g(x_b)]` and the second term the
+    variances :math:`\mathrm{Var}[g(x_b)]` on its diagonal
+    (:func:`kronecker_increment_vectors`).
     :math:`M_a = \operatorname{diag}(s_a)` is the precision the observations give the
     prediction of layer :math:`a`, with :math:`s_a` the relaxed effective precision
     (:func:`~pyhgf.updates.vectorised.learning.variational.relaxed_effective_precision`).
@@ -220,15 +234,17 @@ def resolve_kronecker_settings(
             The descent gradient the step preconditions, one of
             :data:`KRONECKER_GRADIENTS`: ``"variational"`` (default in online
             learning; see
-            :func:`~pyhgf.updates.vectorised.learning.variational.vectorised_variational_gradient`),
+            :func:`~pyhgf.updates.vectorised.learning.variational.vectorised_variational_gradient`;
+            under ``mean_field_updates`` it shrinks each weight by the conditional
+            expected precision of its child in place of the relaxed effective
+            precision, and :class:`~pyhgf.model.DeepNetwork` warns),
             ``"precision_weighted"`` (default in batch learning; see
             :func:`~pyhgf.updates.vectorised.learning.factors.learning_weights_vectorised`),
             or ``"backprop"``, the gradient, by automatic differentiation, of the
             precision-weighted squared error of the network's forward pass, which
             ignores the inference (see
             :func:`~pyhgf.updates.vectorised.learning.backprop.vectorised_backprop_gradient`).
-            ``"variational"`` and ``"backprop"`` are available in online learning
-            only.
+            ``"backprop"`` is available in online learning only.
         ``bias_correction``
             Whether the factors start at zero and are divided by their mass, rather
             than starting at the identity (default ``False``).
@@ -244,9 +260,9 @@ def resolve_kronecker_settings(
         (:meth:`~pyhgf.model.DeepNetwork.batch_update` and
         :class:`~pyhgf.model.hybrid.DeepNetworkAdapter`) rather than online learning
         (:meth:`~pyhgf.model.DeepNetwork.fit`, default). Batch learning contracts the
-        gradient over the batch from two vectors per sample, which only
-        ``"precision_weighted"`` provides, so it is then the default ``gradient``
-        and the only one accepted.
+        gradient over the batch from vectors per sample, which ``"backprop"`` does
+        not provide, so it is refused there, and the default ``gradient`` is then
+        ``"precision_weighted"``.
 
     Returns
     -------
@@ -261,8 +277,7 @@ def resolve_kronecker_settings(
         not one of :data:`KRONECKER_GRADIENTS`, or ``anchor`` is outside 0 to 1 or
         positive without ``bias_correction``.
     NotImplementedError
-        If ``batch`` is true and ``gradient`` is ``"variational"`` or
-        ``"backprop"``.
+        If ``batch`` is true and ``gradient`` is ``"backprop"``.
 
     References
     ----------
@@ -314,12 +329,12 @@ def resolve_kronecker_settings(
         raise ValueError(
             f"gradient must be one of {KRONECKER_GRADIENTS}, got {gradient!r}."
         )
-    if batch and gradient != "precision_weighted":
+    if batch and gradient == BACKPROP_KIND:
         raise NotImplementedError(
             f"The {gradient!r} gradient is available in online learning (fit) only: "
-            "it is not a product of two per-sample vectors, which is what the batch "
-            "average contracts. Batch learning with learning_kind='kronecker' uses "
-            "the 'precision_weighted' gradient, its default there."
+            "it is not a product of per-sample vectors, which is what the batch "
+            "average contracts. Batch learning with learning_kind='kronecker' takes "
+            "the 'precision_weighted' gradient, its default there, or 'variational'."
         )
     anchor = float(settings["anchor"])
     if not 0.0 <= anchor <= 1.0:
@@ -612,15 +627,29 @@ def kronecker_increment_vectors(network: VectorisedNetwork) -> tuple:
     - a clamped binary child contributes :math:`\hat{p}(1 - \hat{p})` and ``p`` is
       ``None``.
 
-    :math:`h = g(\mu_b)` is the coupled parent activation at the posterior means and
-    :math:`v = g'(\mu_b)^2 / \pi_b` the posterior variance it carries, both padded
-    with the constant input (variance zero) when the weights carry a bias.
-    :math:`\pi_b` is the precision of the parent under a belief that factorises over
-    the units of its layer
+    :math:`h` and :math:`v` are the mean and the variance of the coupled activation
+    of each parent, with :math:`g` replaced by a linear function under the posterior
+    belief :math:`\mathcal{N}(\mu_b, 1/\pi_b)` of the parent
+    (:meth:`pyhgf.coupling.Coupling.linearise`), of slope :math:`A_b` and residual
+    variance :math:`R_b`: :math:`h` is its value at the posterior mean and :math:`v =
+    A_b^2 / \pi_b + R_b`. With the first-order expansion this is :math:`h = g(\mu_b)`
+    and :math:`v = g'(\mu_b)^2 / \pi_b`; with the exact coupling moments (see
+    :func:`~pyhgf.updates.vectorised.elements._volatile_coupling_moments`), :math:`h
+    = \mathbb{E}[g(x_b)]` and :math:`v = \mathrm{Var}[g(x_b)]`, so that the
+    increments read the linearisation that the sweeps used. Both are padded with the
+    constant input (variance zero) when the weights carry a bias. :math:`\pi_b` is
+    the precision of the parent under a belief that factorises over the units of its
+    layer
     (:func:`~pyhgf.updates.vectorised.learning.variational.factorised_posterior_precisions`). The top
     element is clamped to the predictors, so its variance is zero unless the sweeps
     update it (``update_input_layer`` with a volatile top layer). Non-finite entries
     are set to zero.
+
+    A ``LayerStack`` holds one weight matrix per slice, and its vectors have a
+    leading axis over the slices. The child of slice 0 is the element below the
+    stack, and the child of every other slice is the slice below it, a hidden
+    layer. When the element below the stack is categorical, ``p`` is zero for the
+    other slices, whose output increments are diagonal.
 
     Parameters
     ----------
@@ -630,13 +659,9 @@ def kronecker_increment_vectors(network: VectorisedNetwork) -> tuple:
     Returns
     -------
     tuple
-        One ``(d, p, h, v)`` per element, ``None`` for the bottom element. Stacked
-        over a batch, they are the ``vectors`` of :func:`vectorised_kronecker_update`.
-
-    Raises
-    ------
-    NotImplementedError
-        If an element is a ``LayerStack``.
+        One ``(d, p, h, v)`` per element, ``None`` for the bottom element; those of
+        a ``LayerStack`` have shape ``(n_slices, n_nodes)``. Stacked over a batch,
+        they are the ``vectors`` of :func:`vectorised_kronecker_update`.
 
     References
     ----------
@@ -646,14 +671,8 @@ def kronecker_increment_vectors(network: VectorisedNetwork) -> tuple:
        refer to the extended version, arXiv:1503.05671.
     """
     elements = network.layers
-    if any(isinstance(element, LayerStack) for element in elements):
-        raise NotImplementedError(
-            "learning_kind='kronecker' does not support layer stacks; add the layers "
-            "one by one with add_layer."
-        )
-    top = len(elements) - 1
-    top_known = not _sweeps_reach_top(network)
     precisions = factorised_posterior_precisions(network)
+    coupling_moments = _volatile_coupling_moments(network)
 
     def finite(a):
         return None if a is None else jnp.where(jnp.isfinite(a), a, 0.0)
@@ -661,28 +680,62 @@ def kronecker_increment_vectors(network: VectorisedNetwork) -> tuple:
     vectors: list = [None]
     for i in range(1, len(elements)):
         parent = elements[i]
-        child_state, child_kind, child_is_input_layer = _child_view(elements[i - 1])
-        if child_kind == "categorical":
-            d = p = child_state.expected_mean
-        elif child_kind == "binary":
-            prob = child_state.expected_mean
-            d, p = prob * (1.0 - prob), None
-        else:
-            d = relaxed_effective_precision(
-                child_state, child_is_input_layer, network.mean_field_updates
+        # A hidden child has a diagonal output increment. Below a categorical element
+        # the output increment of slice 0 of a stack is a full matrix, so its other
+        # slices carry a zero vector p in place of none.
+        zero_p = (
+            isinstance(parent, LayerStack)
+            and _child_view(elements[i - 1])[1] == "categorical"
+        )
+
+        def matrix_vectors(
+            parent_state,
+            _,
+            child_state,
+            child_kind,
+            child_is_input_layer,
+            precision,
+            parent=parent,
+            zero_p=zero_p,
+        ):
+            # The vectors of one weight matrix: ``parent_state`` and ``precision``
+            # are those of one layer, the element ``parent`` gives what its layers
+            # share.
+            if child_kind == "categorical":
+                d = p = child_state.expected_mean
+            elif child_kind == "binary":
+                prob = child_state.expected_mean
+                d, p = prob * (1.0 - prob), None
+            else:
+                d = relaxed_effective_precision(
+                    child_state, child_is_input_layer, network.mean_field_updates
+                )
+                p = jnp.zeros_like(d) if zero_p else None
+            variance = 1.0 / jnp.maximum(precision, _EPS)
+            h, slope, residual = Coupling.from_callable(parent.coupling_fn).linearise(
+                parent_state.mean, variance, coupling_moments
             )
-            p = None
-        mean = parent.state.mean
-        h = parent.coupling_fn(mean)
-        if i == top and top_known:
-            v = jnp.zeros_like(h)
+            v = slope**2 * variance + residual
+            if parent.add_constant_input:
+                h = jnp.append(h, 1.0)
+                v = jnp.append(v, 0.0)
+            return finite(d), finite(p), finite(h), finite(v)
+
+        if isinstance(parent, LayerStack):
+            vectors.append(
+                _map_stack_slices(
+                    parent, elements[i - 1], matrix_vectors, precisions[i]
+                )
+            )
         else:
-            slope = jax.vmap(jax.grad(parent.coupling_fn))(mean)
-            v = slope**2 / jnp.maximum(precisions[i], _EPS)
-        if parent.add_constant_input:
-            h = jnp.append(h, 1.0)
-            v = jnp.append(v, 0.0)
-        vectors.append((finite(d), finite(p), finite(h), finite(v)))
+            vectors.append(
+                matrix_vectors(
+                    parent.state,
+                    parent.weights_mean,
+                    *_child_view(elements[i - 1]),
+                    precisions[i],
+                )
+            )
     return tuple(vectors)
 
 
@@ -723,18 +776,24 @@ def vectorised_kronecker_update(
     (:func:`kronecker_slow_mean_update`) and the stepped weights are pulled toward it
     by the fraction ``anchor``. The rule needs no optimiser.
 
+    A ``LayerStack`` holds one weight matrix per slice, each with its own factors,
+    mass and slow mean, stacked along the leading axis. Every slice is advanced as
+    the weight matrix of a layer, and its quadratic enters the shared trust region.
+
     Parameters
     ----------
     network :
         The network after the update sweep.
     grads :
-        One descent gradient per element, ``None`` for the bottom element.
+        One descent gradient per element, shape of its ``weights_mean``, ``None`` for
+        the bottom element.
     settings :
         The resolved settings of the rule.
     vectors :
         One ``(d, p, h, v)`` per element, as :func:`kronecker_increment_vectors`
-        returns them, each with a leading batch axis. A single sample is a batch of
-        one.
+        returns them, each with a leading batch axis: shape ``(batch, n_nodes)``, or
+        ``(batch, n_slices, n_nodes)`` for a ``LayerStack``. A single sample is a
+        batch of one.
     sample_weights :
         :math:`\omega`, shape ``(batch,)``, summing to one, or all zero for a batch
         that carries no data.
@@ -762,6 +821,61 @@ def vectorised_kronecker_update(
     """
     output_weights = sample_weights * weight_reuse
     mix = (jnp.sum(sample_weights) > 0).astype(sample_weights.dtype)
+
+    def advance(
+        weights, output_factor, input_factor, mass, slow_mean, gradient, d, p, h, v
+    ):
+        # One weight matrix: mixes the increments of the batch into its factors and
+        # preconditions its gradient.
+        output_increment = jnp.diag(output_weights @ d)
+        if p is not None:
+            output_increment = output_increment - jnp.einsum(
+                "b,bi,bj->ij", output_weights, p, p
+            )
+        input_increment = jnp.einsum("b,bi,bj->ij", sample_weights, h, h) + jnp.diag(
+            sample_weights @ v
+        )
+        # Bias-corrected factors are decayed sums, divided by their mass below.
+        output_factor = kronecker_factor_update(
+            output_factor,
+            output_increment,
+            settings.memory,
+            mix,
+            summed=mass is not None,
+        )
+        input_factor = kronecker_factor_update(
+            input_factor, input_increment, settings.memory, mix, summed=mass is not None
+        )
+        if mass is None:
+            output_mean, input_mean = output_factor, input_factor
+        else:
+            mass = kronecker_mass_update(mass, settings.memory, mix)
+            scale = 1.0 / jnp.maximum(mass, _EPS)
+            output_mean = jnp.where(
+                mass > 0, output_factor * scale, jnp.eye(output_factor.shape[0])
+            )
+            input_mean = jnp.where(
+                mass > 0, input_factor * scale, jnp.eye(input_factor.shape[0])
+            )
+        direction, matrix_quadratic = kronecker_direction(
+            output_mean, input_mean, gradient, settings.damping
+        )
+        if settings.anchor > 0:
+            slow_mean = kronecker_slow_mean_update(
+                slow_mean,
+                weights,
+                gradient,
+                output_increment,
+                input_increment,
+                output_mean,
+                input_mean,
+                mass,
+                settings.damping,
+                mix,
+                settings.anchor_prior,
+            )
+        return output_factor, input_factor, mass, direction, slow_mean, matrix_quadratic
+
     elements = list(network.layers)
     advanced = {}
     quadratic = jnp.zeros(())
@@ -778,69 +892,32 @@ def vectorised_kronecker_update(
             raise NotImplementedError(
                 "learning_kind='kronecker' requires fully connected weights."
             )
-        d, p, h, v = vectors[i]
-        output_increment = jnp.diag(output_weights @ d)
-        if p is not None:
-            output_increment = output_increment - jnp.einsum(
-                "b,bi,bj->ij", output_weights, p, p
+        if settings.anchor > 0 and (
+            elem.weights_anchor_mean is None or elem.weights_factor_mass is None
+        ):
+            raise ValueError(
+                f"layers[{i}] needs a slow mean and bias-corrected factors for "
+                f"anchor={settings.anchor}. Install them with "
+                "install_kronecker_belief(bias_correction=True, anchor=True), or "
+                "let learning_kind='kronecker' install them."
             )
-        input_increment = jnp.einsum("b,bi,bj->ij", sample_weights, h, h) + jnp.diag(
-            sample_weights @ v
-        )
-        mass = elem.weights_factor_mass
-        # Bias-corrected factors are decayed sums, divided by their mass below.
-        output_factor = kronecker_factor_update(
+        belief = (
+            elem.weights_mean,
             elem.weights_output_factor,
-            output_increment,
-            settings.memory,
-            mix,
-            summed=mass is not None,
-        )
-        input_factor = kronecker_factor_update(
             elem.weights_input_factor,
-            input_increment,
-            settings.memory,
-            mix,
-            summed=mass is not None,
+            elem.weights_factor_mass,
+            elem.weights_anchor_mean,
+            grads[i],
         )
-        if mass is None:
-            output_mean, input_mean = output_factor, input_factor
+        if isinstance(elem, LayerStack):
+            # One belief per slice: the belief and the gradient carry the slices on
+            # their first axis, the vectors on their second, after the batch.
+            *advanced[i], matrix_quadratic = jax.vmap(
+                advance, in_axes=(0,) * 6 + (1,) * 4
+            )(*belief, *vectors[i])
         else:
-            mass = kronecker_mass_update(mass, settings.memory, mix)
-            scale = 1.0 / jnp.maximum(mass, _EPS)
-            output_mean = jnp.where(
-                mass > 0, output_factor * scale, jnp.eye(output_factor.shape[0])
-            )
-            input_mean = jnp.where(
-                mass > 0, input_factor * scale, jnp.eye(input_factor.shape[0])
-            )
-        direction, matrix_quadratic = kronecker_direction(
-            output_mean, input_mean, grads[i], settings.damping
-        )
-        slow = None
-        if settings.anchor > 0:
-            if elem.weights_anchor_mean is None or mass is None:
-                raise ValueError(
-                    f"layers[{i}] needs a slow mean and bias-corrected factors for "
-                    f"anchor={settings.anchor}. Install them with "
-                    "install_kronecker_belief(bias_correction=True, anchor=True), or "
-                    "let learning_kind='kronecker' install them."
-                )
-            slow = kronecker_slow_mean_update(
-                elem.weights_anchor_mean,
-                elem.weights_mean,
-                grads[i],
-                output_increment,
-                input_increment,
-                output_mean,
-                input_mean,
-                mass,
-                settings.damping,
-                mix,
-                settings.anchor_prior,
-            )
-        advanced[i] = (output_factor, input_factor, mass, direction, slow)
-        quadratic = quadratic + matrix_quadratic
+            *advanced[i], matrix_quadratic = advance(*belief, *vectors[i])
+        quadratic = quadratic + jnp.sum(matrix_quadratic)
 
     step = (
         kronecker_step_scale(quadratic, settings, trust_region_scale)
@@ -850,7 +927,7 @@ def vectorised_kronecker_update(
         direction = jnp.where(jnp.isfinite(direction), direction, 0.0)
         fields = {} if mass is None else {"weights_factor_mass": mass}
         weights = elements[i].weights_mean - step * direction
-        if slow is not None:
+        if settings.anchor > 0:
             weights = weights - settings.anchor * (weights - slow)
             fields["weights_anchor_mean"] = slow
         elements[i] = dataclasses.replace(

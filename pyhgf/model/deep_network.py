@@ -268,8 +268,8 @@ class DeepNetwork:
             mean-field scheme carries no value-coupling variance, so
             combining it with ``feedforward_uncertainty=True`` raises a
             ``ValueError``; ``learning_kind='synaptic_uncertainty'`` is likewise
-            unavailable, since its curvature and evidence terms are derived from
-            the relaxed precisions.
+            unavailable, since the update of each weight is a relaxed update that
+            reads the relaxed precisions of the layers.
         carry_precision :
             Whether volatile layers carry their posterior precision from one sample
             to the next. With ``True`` (the default) a volatile layer carries its
@@ -319,10 +319,10 @@ class DeepNetwork:
             :class:`pyhgf.coupling.Coupling`). With ``"exact"``, the weight update
             of a non-linear coupling function multiplies the prediction error of the
             child by :math:`\mathbb{E}[g(x_b)]`, the activation the prediction read,
-            instead of :math:`g(\mu_b)` at the posterior mean of the parent, and
-            ``learning_kind="synaptic_uncertainty"`` carries the evidence with the
-            mean slope (see
+            instead of :math:`g(\mu_b)` at the posterior mean of the parent (see
             :func:`pyhgf.updates.vectorised.learning.learning_weights_vectorised`).
+            ``learning_kind="synaptic_uncertainty"`` and ``learning_kind="kalman"``
+            read the activation of the prediction under both settings.
             The identity coupling keeps the weight update of ``"taylor"``, so a
             linear network learns the same weights under both settings. The
             predicted means then depend on the predicted precisions, and so on the
@@ -601,6 +601,10 @@ class DeepNetwork:
         **kwargs,
     ) -> "DeepNetwork":
         r"""Add a layer of nodes.
+
+        To add five or more identical hidden layers, use :meth:`add_layer_stack`:
+        the sweeps scan over the stack instead of compiling one copy of the update
+        per layer, so the compile time does not grow with the number of layers.
 
         Parameters
         ----------
@@ -1243,19 +1247,25 @@ class DeepNetwork:
         )
 
     def install_weight_belief(
-        self, layers: Optional[Sequence[int]] = None
+        self,
+        layers: Optional[Sequence[int]] = None,
+        prior_variance: Optional[float] = None,
     ) -> "DeepNetwork":
-        """Give every weight a belief, leaving any already installed untouched.
+        r"""Give every weight a belief, keeping the precision of any already installed.
 
-        The mean of each weight's belief is the weight itself; this adds the
-        second parameter, the accumulated precision above the prior, as an
-        array of zeros beside it (see
+        The mean of each weight's belief is the weight itself; this adds its
+        precision, as the prior precision :math:`\pi_p` (see
+        :attr:`pyhgf.typing.vectorised.Layer.weights_precision_prior`) and the
+        precision accumulated above it, an array of zeros beside the weights (see
         :attr:`pyhgf.typing.vectorised.Layer.weights_precision_delta`). Zero
-        precision_delta is the prior belief, so a network trained from a fresh install
-        starts exactly where plain descent at the prior variance starts.
+        accumulated precision is the prior belief. From then on the prediction
+        sweep adds the variance of the weights to the predicted variance of the
+        volatile layers (see
+        :func:`pyhgf.updates.vectorised.volatile.prediction.vectorised_layer_prediction`).
 
-        ``learning_kind="synaptic_uncertainty"`` calls this itself, so it is
-        only needed to install a belief ahead of time, or on part of a network.
+        ``learning_kind="synaptic_uncertainty"`` calls this itself with its
+        ``prior_variance`` setting, so it is only needed to install a belief ahead
+        of time, or on part of a network.
 
         Parameters
         ----------
@@ -1264,6 +1274,12 @@ class DeepNetwork:
             ``0`` is the bottom layer. ``None`` (default) covers every element
             holding a weight matrix. The bottom layer holds none, so naming it
             raises.
+        prior_variance :
+            Variance :math:`1/\pi_p` of the prior belief of every weight of the
+            selected elements, positive. An element that already carries a belief
+            keeps its accumulated precision and takes this prior. ``None``
+            (default) gives a variance of 1 to the elements that carry no belief
+            and leaves the others as they are.
 
         Returns
         -------
@@ -1273,13 +1289,19 @@ class DeepNetwork:
         Raises
         ------
         ValueError
-            If the network has no layers yet, or a named element holds no
-            weight matrix.
+            If the network has no layers yet, a named element holds no weight
+            matrix, or ``prior_variance`` is not positive.
         """
         if self.state is None:
             raise ValueError(
                 "Network has no layers yet. Call add_layer(...) before "
                 "install_weight_belief()."
+            )
+        if prior_variance is not None and not (
+            prior_variance > 0 and np.isfinite(prior_variance)
+        ):
+            raise ValueError(
+                f"prior_variance must be positive and finite, got {prior_variance}."
             )
         selected = None if layers is None else {int(i) for i in layers}
         if selected is not None:
@@ -1296,16 +1318,25 @@ class DeepNetwork:
                 )
         elements = []
         for index, elem in enumerate(self.state.layers):
-            if (
-                elem.weights_mean is None
-                or elem.weights_precision_delta is not None
-                or (selected is not None and index not in selected)
+            if elem.weights_mean is None or (
+                selected is not None and index not in selected
             ):
+                elements.append(elem)
+                continue
+            installed = elem.weights_precision_delta is not None
+            if installed and prior_variance is None:
                 elements.append(elem)
                 continue
             elements.append(
                 dataclasses.replace(
-                    elem, weights_precision_delta=jnp.zeros_like(elem.weights_mean)
+                    elem,
+                    weights_precision_delta=elem.weights_precision_delta
+                    if installed
+                    else jnp.zeros_like(elem.weights_mean),
+                    weights_precision_prior=jnp.asarray(
+                        1.0 if prior_variance is None else 1.0 / prior_variance,
+                        elem.weights_mean.dtype,
+                    ),
                 )
             )
         self.state = dataclasses.replace(self.state, layers=tuple(elements))
@@ -1337,6 +1368,11 @@ class DeepNetwork:
         replaced belief also restarts its slow mean: a copy of ``weights_mean`` with
         ``anchor``, none without.
 
+        A layer stack (:meth:`add_layer_stack`) holds one weight matrix per slice,
+        and one belief for each: the factors, the mass and the slow mean carry a
+        leading axis over the slices, and slice :math:`k` is the belief the same
+        layer would carry if the layers were added one by one.
+
         Parameters
         ----------
         bias_correction :
@@ -1354,7 +1390,7 @@ class DeepNetwork:
         ValueError
             If the network has no layers yet.
         NotImplementedError
-            If an element holding weights is a layer stack or is not fully connected.
+            If an element holding weights is not fully connected.
         """
         if self.state is None:
             raise ValueError(
@@ -1367,11 +1403,6 @@ class DeepNetwork:
             if weights_mean is None:
                 elements.append(elem)
                 continue
-            if not isinstance(elem, Layer):
-                raise NotImplementedError(
-                    "learning_kind='kronecker' does not support layer stacks; add "
-                    "the layers one by one with add_layer."
-                )
             if not elem.fully_connected:
                 raise NotImplementedError(
                     "learning_kind='kronecker' requires fully connected weights."
@@ -1389,16 +1420,21 @@ class DeepNetwork:
                     )
                 elements.append(elem)
                 continue
-            n_child, n_in = weights_mean.shape
+            # The weights of a layer stack carry a leading axis over its slices, and
+            # so does every field of the belief: one weight matrix per slice.
+            slices = weights_mean.shape[:-2]
+            n_child, n_in = weights_mean.shape[-2:]
             dtype = weights_mean.dtype
             if bias_correction:
-                output = jnp.zeros((n_child, n_child), dtype)
-                input_ = jnp.zeros((n_in, n_in), dtype)
-                mass = jnp.zeros((), dtype)
+                output = jnp.zeros((*slices, n_child, n_child), dtype)
+                input_ = jnp.zeros((*slices, n_in, n_in), dtype)
+                mass = jnp.zeros(slices, dtype)
             else:
-                output, input_ = (
-                    jnp.eye(n_child, dtype=dtype),
-                    jnp.eye(n_in, dtype=dtype),
+                output = jnp.broadcast_to(
+                    jnp.eye(n_child, dtype=dtype), (*slices, n_child, n_child)
+                )
+                input_ = jnp.broadcast_to(
+                    jnp.eye(n_in, dtype=dtype), (*slices, n_in, n_in)
                 )
                 mass = None
             elements.append(
@@ -1432,6 +1468,11 @@ class DeepNetwork:
         :attr:`~pyhgf.typing.vectorised.Layer.weights_factor_mass` and
         :attr:`~pyhgf.typing.vectorised.Layer.weights_anchor_mean` removed.
 
+        A layer stack (:meth:`add_layer_stack`) holds one weight matrix per slice,
+        and one belief for each: its three fields carry a leading axis over the
+        slices, and slice :math:`k` is the belief the same layer would carry if the
+        layers were added one by one.
+
         Parameters
         ----------
         prior_precision :
@@ -1451,7 +1492,7 @@ class DeepNetwork:
             and the weights of a matrix have no variance, as before
             :meth:`weight_initialisation`.
         NotImplementedError
-            If an element holding weights is a layer stack or is not fully connected.
+            If an element holding weights is not fully connected.
         """
         if self.state is None:
             raise ValueError(
@@ -1464,11 +1505,6 @@ class DeepNetwork:
             if weights_mean is None:
                 elements.append(elem)
                 continue
-            if not isinstance(elem, Layer):
-                raise NotImplementedError(
-                    "learning_kind='kalman' does not support layer stacks; add the "
-                    "layers one by one with add_layer."
-                )
             if not elem.fully_connected:
                 raise NotImplementedError(
                     "learning_kind='kalman' requires fully connected weights."
@@ -1476,25 +1512,34 @@ class DeepNetwork:
             if elem.weights_prior_precision is not None:
                 elements.append(elem)
                 continue
-            n_child, n_in = weights_mean.shape
+            # The weights of a layer stack carry a leading axis over its slices, and
+            # so does every field of the belief: one weight matrix per slice.
+            slices = weights_mean.shape[:-2]
+            n_child, n_in = weights_mean.shape[-2:]
             dtype = weights_mean.dtype
-            precision = prior_precision
-            if precision is None:
+            if prior_precision is None:
                 n_parents = n_in - int(elem.add_constant_input)
-                variance = float(jnp.var(weights_mean[:, :n_parents]))
-                if not (variance > 0 and np.isfinite(variance)):
+                variance = np.asarray(
+                    jnp.var(weights_mean[..., :n_parents], axis=(-2, -1))
+                )
+                if not np.all((variance > 0) & np.isfinite(variance)):
                     raise ValueError(
                         "The weights of a matrix have no variance, so their prior "
                         "precision cannot be read from them. Initialise the weights "
                         "with weight_initialisation(), or pass prior_precision."
                     )
-                precision = 1.0 / variance
+                precision = jnp.asarray(1.0 / variance, dtype)
+            else:
+                precision = jnp.full(slices, prior_precision, dtype)
             elements.append(
                 dataclasses.replace(
                     elem,
-                    weights_prior_precision=jnp.asarray(precision, dtype),
-                    weights_output_factor=jnp.eye(n_child, dtype=dtype),
-                    weights_input_factor=precision * jnp.eye(n_in, dtype=dtype),
+                    weights_prior_precision=precision,
+                    weights_output_factor=jnp.broadcast_to(
+                        jnp.eye(n_child, dtype=dtype), (*slices, n_child, n_child)
+                    ),
+                    weights_input_factor=precision[..., None, None]
+                    * jnp.eye(n_in, dtype=dtype),
                     weights_factor_mass=None,
                     weights_anchor_mean=None,
                 )
@@ -1646,11 +1691,11 @@ class DeepNetwork:
     ) -> tuple[str, Optional[BeliefSettings]]:
         """Resolve a learning kind into the gradient it descends and its settings.
 
-        ``'synaptic_uncertainty'`` names both the weight-belief rule and the
-        gradient it descends, so the kind comes back unchanged either way. What
-        selecting it adds is its settings, a step size taken from the belief
-        rather than an optimiser, and the belief installed on the
-        weight-carrying elements, which this does. ``'kronecker'`` names the
+        ``'synaptic_uncertainty'`` names the weight-belief rule, which reads its own
+        vectors from the layers; it comes back as ``'precision_weighted'``, the
+        gradient the health check of :meth:`fit` reads, with its settings, and its
+        belief is installed on the weight-carrying elements with the prior of the
+        settings. ``'kronecker'`` names the
         Kronecker-factored weight belief; it comes back as the gradient named by
         its ``gradient`` setting, with its settings, and its factors are installed.
         ``'kalman'`` names the Kalman weight belief, which reads its own gradient
@@ -1680,6 +1725,14 @@ class DeepNetwork:
         tuple
             ``(gradient_kind, settings)``, the second being ``None`` for every
             kind but ``'synaptic_uncertainty'``, ``'kronecker'`` and ``'kalman'``.
+
+        Warns
+        -----
+        UserWarning
+            If ``'kronecker'`` descends the ``"variational"`` gradient under
+            ``mean_field_updates``, where the gradient shrinks each weight by the
+            conditional expected precision of its child (see
+            :func:`~pyhgf.updates.vectorised.learning.kronecker.resolve_kronecker_settings`).
         """
         if learning_kind == KALMAN_KIND:
             # Resolved before the belief is installed, so invalid settings raise
@@ -1691,6 +1744,23 @@ class DeepNetwork:
             # Resolved before the factors are installed, so invalid settings raise
             # without leaving the network half-configured.
             kronecker_settings = resolve_kronecker_settings(learning_kwargs, batch)
+            if kronecker_settings.gradient == VARIATIONAL_KIND and (
+                self.mean_field_updates
+            ):
+                warnings.warn(
+                    "learning_kind='kronecker' descends the 'variational' gradient "
+                    "under mean_field_updates. The mean-field posterior has no "
+                    "covariance between layers, so this gradient shrinks each weight "
+                    "by the conditional expected precision of its child times the "
+                    "variance of the coupled activation of its parent. The relaxed "
+                    "updates replace that precision by the relaxed effective "
+                    "precision of the child, which is smaller. With precise hidden "
+                    "layers the shrinkage can exceed the prediction-error term of "
+                    "the gradient, and the weights then decay towards zero. Use the "
+                    "relaxed updates (mean_field_updates=False) with this gradient.",
+                    UserWarning,
+                    stacklevel=3,
+                )
             self.install_kronecker_belief(
                 kronecker_settings.bias_correction, kronecker_settings.anchor > 0
             )
@@ -1709,16 +1779,16 @@ class DeepNetwork:
         if self.mean_field_updates:
             raise ValueError(
                 "learning_kind='synaptic_uncertainty' is derived from the "
-                "relaxed updates (its curvature and evidence terms read the "
-                "relaxed precisions) and is not available with "
+                "relaxed updates (the update of each weight reads the relaxed "
+                "precisions of the layers) and is not available with "
                 "mean_field_updates=True."
             )
 
         # Resolved before the belief is installed, so invalid settings raise
         # without leaving the network half-configured.
         settings = resolve_synaptic_uncertainty_settings(learning_kwargs)
-        self.install_weight_belief()
-        return learning_kind, settings
+        self.install_weight_belief(prior_variance=settings.prior_variance)
+        return "precision_weighted", settings
 
     def _require_deep_backend(self, method: str) -> None:
         """Reject deep-network entry points on a continuous network."""
@@ -1846,7 +1916,7 @@ class DeepNetwork:
             rule (:func:`~pyhgf.updates.vectorised.learning.synaptic_uncertainty.resolve_synaptic_uncertainty_settings`)
             and ``"kronecker"`` the Kronecker-factored weight belief
             (:func:`~pyhgf.updates.vectorised.learning.kronecker.resolve_kronecker_settings`;
-            layers added one by one, fully connected). The ``gradient`` setting of
+            fully connected layers). The ``gradient`` setting of
             ``"kronecker"`` can also be ``"variational"``, the expected
             log-likelihood of each weight matrix under the posterior of the beliefs,
             posterior variances included
@@ -1854,13 +1924,15 @@ class DeepNetwork:
             or ``"backprop"``, the precision-weighted squared error of the network's
             forward pass, by automatic differentiation, reading none of the hidden
             beliefs (see :mod:`pyhgf.updates.vectorised.learning.backprop`; it needs
-            a continuous observed layer); in :meth:`batch_update` it defaults to,
-            and has to be, ``"precision_weighted"``. ``"kalman"`` runs the Kalman weight belief
+            a continuous observed layer); in :meth:`batch_update` it defaults to
+            ``"precision_weighted"`` and cannot be ``"backprop"``. ``"kalman"`` runs
+            the Kalman weight belief
             (:func:`~pyhgf.updates.vectorised.learning.kalman.resolve_kalman_settings`;
-            layers added one by one, fully connected), a Bayesian update of a
-            Kronecker-factored belief about each weight matrix that reads its
-            gradient and its precision from the layers and has no step size. The
-            three beliefs take their own steps, so ``optimiser`` is then unused.
+            fully connected layers), a Bayesian update of a Kronecker-factored
+            belief about each weight matrix that reads its gradient and its
+            precision from the layers and has no step size. The three beliefs take
+            their own steps, so ``optimiser`` is then unused, and each accepts
+            layers added one by one or as a layer stack.
         learning_kwargs :
             Settings of ``"synaptic_uncertainty"``, ``"kronecker"`` or ``"kalman"``,
             as the three functions above resolve them.
@@ -2285,7 +2357,8 @@ class DeepNetwork:
         learning_kwargs :
             Settings of ``"synaptic_uncertainty"``, ``"kronecker"`` or ``"kalman"``,
             as in :meth:`fit`. The ``gradient`` setting of ``"kronecker"`` defaults
-            to ``"precision_weighted"``, the only gradient batch learning accepts.
+            to ``"precision_weighted"``; ``"backprop"`` is not available in batch
+            learning.
         update_precisions :
             If True (default), carry the batch-averaged change of the
             precision state (the value-level precision each volatile layer

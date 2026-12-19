@@ -299,8 +299,8 @@ class DeepNetworkAdapter(PCModule):
     learning_kind :
         Weight-gradient mode, as in :meth:`~pyhgf.model.DeepNetwork.fit`.
         ``"synaptic_uncertainty"`` selects the weight-belief rule, whose
-        settings come from ``learning_kwargs`` and whose step size is each
-        weight's own belief variance, so ``optimiser`` is then unused.
+        settings come from ``learning_kwargs`` and whose step is the posterior
+        update of the belief of each weight, so ``optimiser`` is then unused.
         ``"kronecker"`` selects the Kronecker-factored weight belief, which also
         takes its own step; its ``gradient`` setting defaults to, and has to be,
         ``"precision_weighted"``, the only gradient of batch learning (see
@@ -327,9 +327,9 @@ class DeepNetworkAdapter(PCModule):
         wrapped network's weights are *shared* across several positions of each
         sample: the plain batch mean then divides by the reuse count, which that
         weight's true per-sample gradient and curvature sum over instead. It
-        rescales the mean gradient and, under
-        ``learning_kind="synaptic_uncertainty"``, the importance increment too, so
-        it reaches every learning path rather than only ``optimiser`` (see
+        rescales the mean gradient of every learning path but
+        ``learning_kind="synaptic_uncertainty"``, which sums over the rows it is
+        fed and does not read it (see
         :func:`pyhgf.utils.vectorised_belief_propagation._batch_step`).
     """
 

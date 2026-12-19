@@ -30,7 +30,7 @@ from __future__ import annotations
 import jax
 import jax.numpy as jnp
 
-from pyhgf.typing.vectorised import VectorisedNetwork
+from pyhgf.typing.vectorised import LayerStack, VectorisedNetwork
 
 #: The ``gradient`` setting of ``"kronecker"`` that ignores the inference: the gradient
 #: of the precision-weighted squared error of the network's forward pass, by automatic
@@ -51,13 +51,13 @@ def vectorised_backprop_gradient(network: VectorisedNetwork) -> tuple:
     Parameters
     ----------
     network :
-        The network after the update sweep, with its layers added one by one.
+        The network after the update sweep.
 
     Returns
     -------
     tuple
-        One gradient per element, shape of its ``weights_mean``, ``None`` for the
-        observed (bottom) layer.
+        One gradient per element, shape of its ``weights_mean`` (one matrix per
+        slice for a ``LayerStack``), ``None`` for the observed (bottom) layer.
 
     Raises
     ------
@@ -78,11 +78,29 @@ def vectorised_backprop_gradient(network: VectorisedNetwork) -> tuple:
         value = elements[top].state.mean
         for i in range(top, 0, -1):
             parent = elements[i]
-            matrix = weights[i - 1]
             n_parents = parent.state.mean.shape[-1]
-            value = matrix[:, :n_parents] @ parent.coupling_fn(value)
-            if parent.add_constant_input:
-                value = value + matrix[:, -1]
+
+            def forward(value, matrix, parent=parent, n_parents=n_parents):
+                # The means of the children, from those of one layer.
+                value = matrix[:, :n_parents] @ parent.coupling_fn(value)
+                if parent.add_constant_input:
+                    value = value + matrix[:, -1]
+                return value
+
+            if isinstance(parent, LayerStack):
+                # The pass enters a stack at its topmost slice and leaves it at
+                # slice 0, whose weights predict the element below.
+                value, _ = jax.lax.scan(
+                    lambda value, matrix, forward=forward: (
+                        forward(value, matrix),
+                        None,
+                    ),
+                    value,
+                    weights[i - 1],
+                    reverse=True,
+                )
+            else:
+                value = forward(value, weights[i - 1])
         return 0.5 * jnp.sum(precision * (target - value) ** 2)
 
     weights = tuple(element.weights_mean for element in elements[1:])

@@ -31,6 +31,7 @@ from pyhgf.updates.vectorised.elements import (
     _EPS,
     _child_view,
     _integrates_other_parents,
+    _map_stack_slices,
     _volatile_coupling_moments,
 )
 
@@ -334,11 +335,16 @@ def kalman_increment_vectors(
 
     Non-finite entries are set to zero.
 
+    A ``LayerStack`` holds one weight matrix per slice, and its vectors have a
+    leading axis over the slices. The child of slice 0 is the element below the
+    stack, and the child of every other slice is the slice below it, a hidden
+    layer. When the element below the stack is categorical, ``p`` is zero for the
+    other slices, whose output terms are diagonal.
+
     Parameters
     ----------
     network :
-        The network after the update sweep on one sample, with its layers added one
-        by one.
+        The network after the update sweep on one sample.
     curvature :
         ``"fisher"`` (default) or ``"bound"``: the curvature of a clamped categorical
         or binary child.
@@ -346,13 +352,9 @@ def kalman_increment_vectors(
     Returns
     -------
     tuple
-        One ``(e, d, p, h)`` per element, ``None`` for the bottom element. Stacked
-        over a batch, they are the ``vectors`` of :func:`vectorised_kalman_update`.
-
-    Raises
-    ------
-    NotImplementedError
-        If an element is a ``LayerStack``.
+        One ``(e, d, p, h)`` per element, ``None`` for the bottom element; those of
+        a ``LayerStack`` have shape ``(n_slices, n_nodes)``. Stacked over a batch,
+        they are the ``vectors`` of :func:`vectorised_kalman_update`.
 
     References
     ----------
@@ -361,23 +363,19 @@ def kalman_increment_vectors(
        doi:10.1007/BF00048682
     """
     elements = network.layers
-    if any(isinstance(element, LayerStack) for element in elements):
-        raise NotImplementedError(
-            "learning_kind='kalman' does not support layer stacks; add the layers "
-            "one by one with add_layer."
-        )
     coupling_moments = _volatile_coupling_moments(network)
 
     def finite(a):
         return None if a is None else jnp.where(jnp.isfinite(a), a, 0.0)
 
-    vectors: list = [None]
-    for i in range(1, len(elements)):
-        parent = elements[i]
-        child_state, child_kind, child_is_input_layer = _child_view(elements[i - 1])
+    def matrix_vectors(
+        parent, parent_state, weights, child_state, child_kind, child_is_input_layer
+    ):
+        # The vectors of one weight matrix: ``parent_state`` and ``weights`` are those
+        # of one layer, the element ``parent`` gives what its layers share.
         h, slope, _ = Coupling.from_callable(parent.coupling_fn).linearise(
-            parent.state.expected_mean,
-            1.0 / parent.state.expected_precision,
+            parent_state.expected_mean,
+            1.0 / parent_state.expected_precision,
             coupling_moments,
         )
         error = child_state.mean - child_state.expected_mean
@@ -403,10 +401,10 @@ def kalman_increment_vectors(
             if not network.mean_field_updates and _integrates_other_parents(
                 child_kind, network.feedforward_uncertainty, network.predict_precision
             ):
-                n_parents = parent.state.mean.shape[-1]
+                n_parents = parent_state.mean.shape[-1]
                 variance = variance + jnp.matmul(
-                    parent.weights_mean[:, :n_parents] ** 2,
-                    slope**2 / parent.state.expected_precision,
+                    weights[:, :n_parents] ** 2,
+                    slope**2 / parent_state.expected_precision,
                 )
             d = 1.0 / variance
             e = d * error
@@ -419,7 +417,36 @@ def kalman_increment_vectors(
             e = expected * error
         if parent.add_constant_input:
             h = jnp.append(h, 1.0)
-        vectors.append((finite(e), finite(d), finite(p), finite(h)))
+        return finite(e), finite(d), finite(p), finite(h)
+
+    vectors: list = [None]
+    for i in range(1, len(elements)):
+        parent = elements[i]
+        child_state, child_kind, child_is_input_layer = _child_view(elements[i - 1])
+        if not isinstance(parent, LayerStack):
+            vectors.append(
+                matrix_vectors(
+                    parent,
+                    parent.state,
+                    parent.weights_mean,
+                    child_state,
+                    child_kind,
+                    child_is_input_layer,
+                )
+            )
+            continue
+        # A hidden child has a diagonal output term. Below a categorical element the
+        # output term of slice 0 is a full matrix, so the other slices carry a zero
+        # vector p in place of none.
+        full_output = child_kind == "categorical"
+
+        def slice_vectors(*slice_view, parent=parent, full_output=full_output):
+            e, d, p, h = matrix_vectors(parent, *slice_view)
+            if full_output and p is None:
+                p = jnp.zeros_like(d)
+            return e, d, p, h
+
+        vectors.append(_map_stack_slices(parent, elements[i - 1], slice_vectors))
     return tuple(vectors)
 
 
@@ -607,6 +634,10 @@ def vectorised_kalman_update(
     matrix of the network. A step with no observation leaves the weights and the
     factors unchanged. The rule needs no optimiser.
 
+    Every slice of a ``LayerStack`` holds the belief of its own weight matrix, with
+    the factors and the prior precision stacked along a leading axis. Each slice is
+    advanced as a layer is, and the sum of the trust region runs over the slices.
+
     Parameters
     ----------
     network :
@@ -615,7 +646,9 @@ def vectorised_kalman_update(
         The resolved settings of the rule.
     vectors :
         One ``(e, d, p, h)`` per element, as :func:`kalman_increment_vectors` returns
-        them, each with a leading batch axis. A single sample is a batch of one.
+        them, each with a leading batch axis: shape ``(batch, n_nodes)`` for a
+        ``Layer`` and ``(batch, n_slices, n_nodes)`` for a ``LayerStack``. A single
+        sample is a batch of one.
     gradient_weights :
         :math:`\omega`, shape ``(batch,)``, summing to one: the weights of the
         samples in the mean of the batch.
@@ -646,6 +679,47 @@ def vectorised_kalman_update(
     count = jnp.sum(evidence_weights)
     has_data = (count > 0).astype(evidence_weights.dtype)
     mean_weights = evidence_weights / jnp.maximum(count, 1.0)
+
+    def advance(output_factor, input_factor, prior_precision, e, d, p, h):
+        # One weight matrix: its updated factors, its unscaled step and the squared
+        # change of the predictions of its child. A step without an observation
+        # forgets nothing.
+        output_factor, input_factor = kalman_projection(
+            output_factor,
+            input_factor,
+            d,
+            p,
+            h,
+            evidence_weights,
+            settings.iterations,
+            weight_reuse,
+            prior_precision=prior_precision,
+            forgetting=has_data / settings.memory,
+        )
+        gradient = (
+            count * weight_reuse * jnp.matmul((e * gradient_weights[:, None]).T, h)
+        )
+        if p is None:
+            step = gradient / jnp.diagonal(output_factor)[:, None]
+        else:
+            step = jax.scipy.linalg.cho_solve(
+                jax.scipy.linalg.cho_factor(output_factor), gradient
+            )
+        step = jax.scipy.linalg.cho_solve(
+            jax.scipy.linalg.cho_factor(input_factor), step.T
+        ).T
+        step = jnp.where(jnp.all(jnp.isfinite(step)), step, 0.0)
+        quadratic = jnp.zeros((), step.dtype)
+        if settings.trust_region is not None:
+            # Squared change of the child's prediction under the precision of each
+            # sample, averaged over the samples that count as observations.
+            change = jnp.matmul(h, step.T)
+            per_sample = jnp.sum(d * change**2, axis=1)
+            if p is not None:
+                per_sample = per_sample - jnp.sum(p * change, axis=1) ** 2
+            quadratic = weight_reuse * jnp.sum(mean_weights * per_sample)
+        return output_factor, input_factor, step, quadratic
+
     elements = list(network.layers)
     advanced = {}
     quadratic = jnp.zeros(())
@@ -666,41 +740,22 @@ def vectorised_kalman_update(
             raise NotImplementedError(
                 "learning_kind='kalman' requires fully connected weights."
             )
-        e, d, p, h = vectors[i]
-        # A step without an observation forgets nothing.
-        output_factor, input_factor = kalman_projection(
+        belief = (
             elem.weights_output_factor,
             elem.weights_input_factor,
-            d,
-            p,
-            h,
-            evidence_weights,
-            settings.iterations,
-            weight_reuse,
-            prior_precision=elem.weights_prior_precision,
-            forgetting=has_data / settings.memory,
+            elem.weights_prior_precision,
         )
-        gradient = (
-            count * weight_reuse * jnp.matmul((e * gradient_weights[:, None]).T, h)
-        )
-        if p is None:
-            step = gradient / jnp.diagonal(output_factor)[:, None]
+        if isinstance(elem, LayerStack):
+            # One belief per slice. The vectors carry the batch axis first and the
+            # slice axis second; a vector p that is None has no axis to map.
+            output_factor, input_factor, step, squared_change = jax.vmap(
+                advance, in_axes=(0, 0, 0, 1, 1, 1, 1)
+            )(*belief, *vectors[i])
         else:
-            step = jax.scipy.linalg.cho_solve(
-                jax.scipy.linalg.cho_factor(output_factor), gradient
+            output_factor, input_factor, step, squared_change = advance(
+                *belief, *vectors[i]
             )
-        step = jax.scipy.linalg.cho_solve(
-            jax.scipy.linalg.cho_factor(input_factor), step.T
-        ).T
-        step = jnp.where(jnp.all(jnp.isfinite(step)), step, 0.0)
-        if settings.trust_region is not None:
-            # Squared change of the child's prediction under the precision of each
-            # sample, averaged over the samples that count as observations.
-            change = jnp.matmul(h, step.T)
-            per_sample = jnp.sum(d * change**2, axis=1)
-            if p is not None:
-                per_sample = per_sample - jnp.sum(p * change, axis=1) ** 2
-            quadratic = quadratic + weight_reuse * jnp.sum(mean_weights * per_sample)
+        quadratic = quadratic + jnp.sum(squared_change)
         advanced[i] = (output_factor, input_factor, step)
 
     scale = 1.0

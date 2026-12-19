@@ -17,6 +17,7 @@ from jax import random
 
 from pyhgf.model import DeepNetwork, DeepNetworkAdapter, FusedPipeline
 from pyhgf.model.transplant import from_feedforward
+from pyhgf.typing.vectorised import LayerStack
 from pyhgf.updates.vectorised.learning import (
     kalman_increment_vectors,
     kalman_projection,
@@ -590,3 +591,89 @@ def test_kalman_prior_is_read_from_the_initial_weights():
     kept = net.state.layers[1].weights_prior_precision
     net.install_kalman_belief(prior_precision=99.0)
     np.testing.assert_array_equal(net.state.layers[1].weights_prior_precision, kept)
+
+
+@pytest.mark.parametrize("mode", ["batch", "online"])
+@pytest.mark.parametrize("bottom", ["volatile", "categorical"])
+def test_kalman_layer_stack_learns_as_its_unrolled_layers(bottom, mode):
+    r"""A ``LayerStack`` carries one belief per slice and learns as its unrolled layers.
+
+    The factors and the prior precision of a stack have a leading axis over its
+    slices, and slice :math:`k` holds the belief of the same layer added with
+    ``add_layer``. The stack sits on the observed layer, so the child of its slice 0
+    is a clamped layer: continuous, or categorical, whose output term is a full
+    matrix where those of the other slices are diagonal. The trust region is
+    shared by the slices and by the layer above the stack.
+    """
+    rng = np.random.default_rng(0)
+    x = rng.normal(size=(12, 2))
+    y = np.eye(4)[rng.integers(0, 4, size=12)]
+    settings = {"prior_precision": None, "memory": 5.0}
+    beliefs = []
+    with enable_x64(True):
+        for stacked in (True, False):
+            net = DeepNetwork(
+                coupling_fn=jax.nn.leaky_relu, feedforward_uncertainty=True
+            )
+            net.add_layer(size=4, kind=bottom, volatility_parent=False)
+            if stacked:
+                net.add_layer_stack([4] * 5, volatility_parent=False)
+            else:
+                for _ in range(5):
+                    net.add_layer(size=4, volatility_parent=False)
+            net.add_layer(size=2, volatility_parent=False)
+            net = net.weight_initialisation("he", key=jax.random.key(3))
+            assert stacked == any(
+                isinstance(layer, LayerStack) for layer in net.state.layers
+            )
+            start = [np.asarray(layer.weights_mean) for layer in net.state.layers[1:]]
+            if mode == "batch":
+                for first in range(0, 12, 4):
+                    net.batch_update(
+                        x[first : first + 4],
+                        y[first : first + 4],
+                        learning_kind="kalman",
+                        learning_kwargs=settings,
+                        update_precisions=False,
+                    )
+            else:
+                net.fit(
+                    x,
+                    y,
+                    learning_kind="kalman",
+                    learning_kwargs=settings,
+                    check_gradient_health=False,
+                )
+            rows = []
+            for layer, initial in zip(net.state.layers[1:], start):
+                assert not np.allclose(layer.weights_mean, initial)
+                fields = (
+                    layer.weights_mean,
+                    layer.weights_output_factor,
+                    layer.weights_input_factor,
+                    layer.weights_prior_precision,
+                )
+                if isinstance(layer, LayerStack):
+                    assert layer.weights_output_factor.shape == (5, 4, 4)
+                    assert layer.weights_input_factor.shape == (5, 5, 5)
+                    # One prior precision per slice, read from its own weights.
+                    assert layer.weights_prior_precision.shape == (5,)
+                    assert len(np.unique(layer.weights_prior_precision)) == 5
+                    rows.extend(zip(*fields))
+                else:
+                    rows.append(fields)
+            beliefs.append([[np.asarray(field) for field in row] for row in rows])
+
+    stacked, unrolled = beliefs
+    assert len(stacked) == len(unrolled) == 6
+    for row, reference in zip(stacked, unrolled):
+        for field, expected in zip(row, reference):
+            assert np.isfinite(field).all()
+            np.testing.assert_allclose(field, expected, rtol=1e-8, atol=1e-12)
+    # Under a categorical layer the output factor of slice 0 is a full matrix, and
+    # those of the other slices stay diagonal.
+    off_diagonal = [
+        np.abs(row[1] - np.diag(np.diag(row[1]))).max() for row in stacked[:5]
+    ]
+    assert (off_diagonal[0] > 0) == (bottom == "categorical")
+    assert max(off_diagonal[1:]) == 0
