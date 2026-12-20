@@ -582,17 +582,18 @@ def _lambert_w0_log_jvp(primals, tangents):
 
 
 def leave_one_out_sum(values: ArrayLike) -> Array:
-    r"""Sum each row of a matrix without the entry of each column.
+    r"""Sum each row of a non-negative matrix without the entry of each column.
 
     Returns ``out[i, j]``, the sum of ``values[i, k]`` over every column
-    :math:`k \neq j`. The sums are formed from exclusive prefix and suffix sums
-    rather than by subtracting each entry from its row total, so they keep their
-    precision when one entry dominates the row.
+    :math:`k \neq j`. An entry above three quarters of its row total is the only such
+    entry of its row, and its sum is formed from the other entries of the row. Every
+    other entry is subtracted from the row total, which leaves at least a quarter of
+    it. The sums therefore keep their precision when one entry dominates the row.
 
     Parameters
     ----------
     values :
-        Matrix of shape ``(n_rows, n_columns)``.
+        Matrix of shape ``(n_rows, n_columns)``, with no negative entry.
 
     Returns
     -------
@@ -600,13 +601,10 @@ def leave_one_out_sum(values: ArrayLike) -> Array:
         Matrix of the same shape.
     """
     values = jnp.asarray(values)
-    zeros = jnp.zeros_like(values[:, :1])
-    prefix = jnp.concatenate([zeros, jnp.cumsum(values[:, :-1], axis=1)], axis=1)
-    suffix = jnp.concatenate(
-        [jnp.flip(jnp.cumsum(jnp.flip(values[:, 1:], axis=1), axis=1), axis=1), zeros],
-        axis=1,
-    )
-    return prefix + suffix
+    total = jnp.sum(values, axis=1, keepdims=True)
+    dominant = values > 0.75 * total
+    others = jnp.sum(jnp.where(dominant, 0.0, values), axis=1, keepdims=True)
+    return jnp.where(dominant, others, total - values)
 
 
 def relaxed_edge_factors(
@@ -657,6 +655,15 @@ def relaxed_edge_factors(
     the other children say about them: the sum is an approximation, which can
     understate or overstate the posterior precision of :math:`x_m`.
 
+    The implementation divides both factors by :math:`\bar{\pi}_{a|m}`, so that they
+    share one division per edge:
+
+    .. math::
+
+        \pi^{\mathrm{eff}}_{a|m} = \frac{\pi^y_a}{1 + \pi^y_a / \bar{\pi}_{a|m}},
+        \qquad
+        g_{a|m} = \frac{\pi_a}{1 + \pi^y_a / \bar{\pi}_{a|m}}.
+
     Parameters
     ----------
     conditional_expected_precision :
@@ -684,13 +691,15 @@ def relaxed_edge_factors(
     """
     conditional_expected_precision = jnp.asarray(conditional_expected_precision)
     precision = jnp.asarray(precision)
-    conditional = 1.0 / (
-        1.0 / conditional_expected_precision[:, None] + leave_one_out_sum(edge_variance)
+    # Predicted variance of the child given one parent alone, 1 / pi_bar_{a|m}.
+    variance = 1.0 / conditional_expected_precision[:, None] + leave_one_out_sum(
+        edge_variance
     )
     if child_is_clamped:
+        conditional = 1.0 / variance
         return conditional, conditional
+    # Both factors over their common denominator, with one division per edge:
+    # pi_eff = pi_y / (1 + pi_y / pi_bar_{a|m}), gain = pi_a / (1 + pi_y / pi_bar_{a|m}).
     pi_y = (precision - jnp.asarray(expected_precision))[:, None]
-    denominator = conditional + pi_y
-    return conditional * pi_y / denominator, (
-        conditional * precision[:, None] / denominator
-    )
+    inverse = 1.0 / (1.0 + pi_y * variance)
+    return pi_y * inverse, precision[:, None] * inverse

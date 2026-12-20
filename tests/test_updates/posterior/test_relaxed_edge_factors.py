@@ -37,7 +37,15 @@ except ImportError:  # jax releases exporting it from jax.experimental only
 def test_leave_one_out_sum_keeps_precision_with_a_dominant_entry():
     """Each entry is the sum of the other columns of its row, without cancellation."""
     values = np.array(
-        [[1e6, 1e-3, 2e-3, 3e-3], [0.5, 1.5, 0.25, 3.0]], dtype=np.float32
+        [
+            [1e6, 1e-3, 2e-3, 3e-3],
+            [0.5, 1.5, 0.25, 3.0],
+            # Two entries share the row total, one entry holds all of it, and none.
+            [2.0, 2.0, 1e-4, 0.0],
+            [7.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0],
+        ],
+        dtype=np.float32,
     )
     expected = np.array([
         [sum(row) - row[j] for j in range(len(row))] for row in values.astype(float)
@@ -45,6 +53,9 @@ def test_leave_one_out_sum_keeps_precision_with_a_dominant_entry():
     out = np.asarray(leave_one_out_sum(jnp.asarray(values)))
     # Subtracting 1e-3 from a float32 total of about 1e6 would lose it entirely.
     assert np.allclose(out, expected, rtol=1e-6)
+    # A row of one entry has nothing left to sum.
+    single = np.asarray(leave_one_out_sum(jnp.asarray(values[:, :1])))
+    assert np.array_equal(single, np.zeros_like(single))
 
 
 @pytest.mark.parametrize("clamped", [False, True], ids=["interior", "clamped"])
