@@ -46,8 +46,9 @@ def _value_messages(
     :math:`\hat{\pi}_a`.
     """
     if integrate_other_parents and not mean_field_updates:
-        edge_variance = (weights * coupling_prime[None, :]) ** 2 / (
-            layer.expected_precision[None, :]
+        # One multiplication per edge: the division is by the parent, not the edge.
+        edge_variance = (
+            weights**2 * (coupling_prime**2 / layer.expected_precision)[None, :]
         )
         effective_precision, gain = relaxed_edge_factors(
             child.conditional_expected_precision,
