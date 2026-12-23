@@ -498,6 +498,80 @@ def test_kalman_curvature_bound_dominates_the_fisher_information():
     np.testing.assert_allclose(d, 0.25)
 
 
+@pytest.mark.parametrize("curvature", ["fisher", "bound"])
+def test_kalman_evidence_above_a_categorical_layer(curvature):
+    r"""The evidence of a hidden unit starts from the curvature of the likelihood.
+
+    Above a clamped categorical layer with the curvature :math:`C = \operatorname{diag}
+    (d) - p p^\top`, the hidden unit :math:`b` receives the evidence
+    :math:`\pi^y_b = A_b^2\, \mathbf{w}_b^\top C\, \mathbf{w}_b`, and its vectors are
+    :math:`\hat{\pi}_b \pi^y_b / (\hat{\pi}_b + \pi^y_b)` and
+    :math:`\hat{\pi}_b \pi_b \delta_b / (\hat{\pi}_b + \pi^y_b)`. With the Fisher
+    information, the evidence is below the difference :math:`\pi_b - \hat{\pi}_b` that
+    the update sweep leaves, which counts every unit of the layer as an observation
+    of precision one.
+    """
+    net = (
+        DeepNetwork(coupling_fn=jnp.tanh, feedforward_uncertainty=True)
+        .add_layer(size=3, kind="categorical")
+        .add_layer(size=4, volatility_parent=False)
+        .add_layer(size=2, volatility_parent=False)
+        .weight_initialisation("xavier", key=jax.random.key(3))
+    )
+    swept = update_sweep(
+        prediction_sweep(net.state, jnp.array([0.4, -1.2])), jnp.array([0.0, 1.0, 0.0])
+    )
+    hidden = swept.layers[1].state
+    vectors = kalman_increment_vectors(swept, curvature)
+    _, d, p, _ = vectors[1]
+    weights = swept.layers[1].weights_mean[:, :4]
+    slope = 1.0 - jnp.tanh(hidden.expected_mean) ** 2
+    evidence = slope**2 * jnp.einsum(
+        "ab,ac,cb->b", weights, jnp.diag(d) - jnp.outer(p, p), weights
+    )
+    if curvature == "fisher":
+        difference = hidden.precision - hidden.expected_precision
+        assert np.all(np.asarray(evidence) < 0.8 * np.asarray(difference))
+
+    softening = hidden.expected_precision / (hidden.expected_precision + evidence)
+    e, d_hidden, p_hidden, _ = vectors[2]
+    assert p_hidden is None
+    np.testing.assert_allclose(d_hidden, evidence * softening, rtol=1e-5)
+    np.testing.assert_allclose(
+        e,
+        hidden.precision * (hidden.mean - hidden.expected_mean) * softening,
+        rtol=1e-5,
+        atol=1e-7,
+    )
+
+
+def test_kalman_evidence_above_a_continuous_layer_is_that_of_the_sweep():
+    """Above a continuous observed layer, the evidence is that of the update sweep.
+
+    The difference of the two precisions of the sweep is taken in 64-bit arithmetic:
+    it is the less accurate of the two forms when the evidence is small.
+    """
+    with enable_x64(True):
+        net = _small_network()
+        swept = update_sweep(
+            prediction_sweep(net.state, jnp.array([0.4, -1.2])), jnp.array([0.3, -0.5])
+        )
+        hidden = swept.layers[1].state
+        e, d, p, _ = kalman_increment_vectors(swept)[2]
+        assert p is None
+        np.testing.assert_allclose(
+            d,
+            hidden.expected_precision
+            * (1.0 - hidden.expected_precision / hidden.precision),
+            rtol=1e-8,
+        )
+        np.testing.assert_allclose(
+            e,
+            hidden.expected_precision * (hidden.mean - hidden.expected_mean),
+            rtol=1e-10,
+        )
+
+
 def test_kalman_trust_region_bounds_the_step():
     """A binding trust region scales the step with its square root.
 
@@ -677,3 +751,197 @@ def test_kalman_layer_stack_learns_as_its_unrolled_layers(bottom, mode):
     ]
     assert (off_diagonal[0] > 0) == (bottom == "categorical")
     assert max(off_diagonal[1:]) == 0
+
+
+def test_kalman_projection_with_input_variances():
+    r"""The variances of the inputs enter the input term as a diagonal.
+
+    With the same output term for every sample, the sum is a Kronecker product and one
+    iteration returns it, with :math:`h_t h_t^\top + \operatorname{diag}(v_t)` as the
+    input term of sample :math:`t`. Variances of zero change nothing.
+    """
+    rng = np.random.default_rng(4)
+    n_child, n_in, batch = 3, 5, 7
+    h = rng.normal(size=(batch, n_in))
+    v = rng.uniform(0.0, 2.0, size=(batch, n_in))
+    d = np.tile(rng.uniform(0.5, 3.0, size=n_child), (batch, 1))
+    output = np.diag(d[0]) * 0.8
+    input_ = 1.3 * np.eye(n_in)
+    with enable_x64(True):
+        arguments = (
+            jnp.asarray(output),
+            jnp.asarray(input_),
+            jnp.asarray(d),
+            None,
+            jnp.asarray(h),
+            jnp.ones(batch),
+        )
+        new_output, new_input = kalman_projection(
+            *arguments, iterations=1, v=jnp.asarray(v)
+        )
+        plain = kalman_projection(*arguments)
+        zero = kalman_projection(*arguments, v=jnp.zeros((batch, n_in)))
+    np.testing.assert_allclose(
+        np.kron(new_output, new_input),
+        np.kron(output, input_)
+        + np.kron(np.diag(d[0]), h.T @ h + np.diag(v.sum(axis=0))),
+        rtol=1e-9,
+    )
+    for a, b in zip(plain, zero):
+        np.testing.assert_allclose(a, b, rtol=1e-12)
+
+
+def test_kalman_posterior_beliefs_with_known_parents():
+    """With known parents and observed children, both beliefs give the same step."""
+    rng = np.random.default_rng(0)
+    x, y = rng.normal(size=(6, 5)), rng.normal(size=(6, 3))
+    beliefs = []
+    with enable_x64(True):
+        for read in ("predicted", "posterior"):
+            net = DeepNetwork(coupling_fn="identity", feedforward_uncertainty=True)
+            net.add_layer(size=3, volatility_parent=False)
+            net.add_layer(
+                size=5, precision=1e12, expected_precision=1e12, volatility_parent=False
+            )
+            net = net.weight_initialisation("xavier", key=jax.random.key(1))
+            net.batch_update(
+                x,
+                y,
+                learning_kind="kalman",
+                learning_kwargs={"memory": 4.0, "beliefs": read},
+                update_precisions=False,
+            )
+            layer = net.state.layers[1]
+            beliefs.append((
+                layer.weights_mean,
+                layer.weights_output_factor,
+                layer.weights_input_factor,
+            ))
+    for predicted, posterior in zip(*beliefs):
+        np.testing.assert_allclose(predicted, posterior, rtol=1e-8)
+
+
+def test_kalman_posterior_beliefs_read_the_variational_gradient():
+    r"""One step is the variational gradient under the curvature of its energy.
+
+    The two observed units share one precision :math:`s`, so the first step of the
+    weights that predict them, without forgetting, has the updated precision
+    :math:`I \otimes (\pi_p I + s\, (\bar{g}\bar{g}^\top + \operatorname{diag}(v)))`,
+    a Kronecker product: the step is the ascent direction of the variational
+    gradient divided by it. Their parents are hidden, so the step differs from that
+    of the predicted beliefs.
+    """
+    from pyhgf.updates.vectorised.learning.variational import (
+        factorised_posterior_precisions,
+        vectorised_variational_gradient,
+    )
+
+    prior = 0.3
+    settings = {"memory": float("inf"), "prior_precision": prior, "trust_region": None}
+    with enable_x64(True):
+        x, y = jnp.array([0.4, -1.2]), jnp.array([0.7, -0.3])
+        net = _small_network()
+        swept = update_sweep(prediction_sweep(net.state, x), y)
+        parent, child = swept.layers[1], swept.layers[0]
+        ascent = -vectorised_variational_gradient(
+            parent_state=parent.state,
+            child_state=child.state,
+            weights=parent.weights_mean,
+            coupling_fn=parent.coupling_fn,
+            parent_has_constant=parent.add_constant_input,
+            child_is_input_layer=child.is_input_layer,
+            parent_precision=factorised_posterior_precisions(swept)[1],
+        )
+        _, s, p, g, v = kalman_increment_vectors(swept, beliefs="posterior")[1]
+        assert p is None
+        assert float(v[:-1].min()) > 0
+        np.testing.assert_allclose(s, s[0])
+        precision = prior * jnp.eye(g.shape[0]) + s[0] * (jnp.outer(g, g) + jnp.diag(v))
+        expected = jnp.linalg.solve(precision, ascent.T).T
+        start = net.state.layers[1].weights_mean
+        moved = {}
+        for read in ("predicted", "posterior"):
+            net = _small_network()
+            net.fit(
+                x[None],
+                y[None],
+                learning_kind="kalman",
+                learning_kwargs={**settings, "beliefs": read},
+                update_precisions=False,
+                check_gradient_health=False,
+            )
+            moved[read] = net.state.layers[1].weights_mean - start
+    np.testing.assert_allclose(moved["posterior"], expected, rtol=1e-8)
+    assert not np.allclose(moved["posterior"], moved["predicted"], rtol=1e-3)
+
+
+@pytest.mark.parametrize("mode", ["batch", "online"])
+def test_kalman_posterior_beliefs_in_a_layer_stack(mode):
+    """With the posterior beliefs, a ``LayerStack`` learns as its unrolled layers."""
+    rng = np.random.default_rng(0)
+    x, y = rng.normal(size=(12, 2)), rng.normal(size=(12, 4))
+    settings = {"memory": 5.0, "beliefs": "posterior"}
+    beliefs = []
+    with enable_x64(True):
+        for stacked in (True, False):
+            net = DeepNetwork(
+                coupling_fn=jax.nn.leaky_relu, feedforward_uncertainty=True
+            )
+            net.add_layer(size=4, volatility_parent=False)
+            if stacked:
+                net.add_layer_stack([4] * 5, volatility_parent=False)
+            else:
+                for _ in range(5):
+                    net.add_layer(size=4, volatility_parent=False)
+            net.add_layer(size=2, volatility_parent=False)
+            net = net.weight_initialisation("he", key=jax.random.key(3))
+            if mode == "batch":
+                for _ in range(2):
+                    net.batch_update(
+                        x,
+                        y,
+                        learning_kind="kalman",
+                        learning_kwargs=settings,
+                        update_precisions=False,
+                    )
+            else:
+                net.fit(
+                    x,
+                    y,
+                    learning_kind="kalman",
+                    learning_kwargs=settings,
+                    check_gradient_health=False,
+                )
+            rows = []
+            for layer in net.state.layers[1:]:
+                fields = (
+                    layer.weights_mean,
+                    layer.weights_output_factor,
+                    layer.weights_input_factor,
+                )
+                if isinstance(layer, LayerStack):
+                    rows.extend(zip(*fields))
+                else:
+                    rows.append(fields)
+            beliefs.append([[np.asarray(field) for field in row] for row in rows])
+    stacked, unrolled = beliefs
+    assert len(stacked) == len(unrolled) == 6
+    for row, reference in zip(stacked, unrolled):
+        for field, expected in zip(row, reference):
+            assert np.isfinite(field).all()
+            np.testing.assert_allclose(field, expected, rtol=1e-8, atol=1e-12)
+
+
+def test_kalman_posterior_beliefs_requirements():
+    """An unknown value is refused, and so is a categorical child."""
+    with pytest.raises(ValueError, match="beliefs"):
+        resolve_kalman_settings({"beliefs": "expected"})
+    net = _small_network(kind="categorical")
+    with pytest.raises(NotImplementedError, match="Gaussian"):
+        net.fit(
+            jnp.array([[0.4, -1.2]]),
+            jnp.array([[1.0, 0.0]]),
+            learning_kind="kalman",
+            learning_kwargs={"beliefs": "posterior"},
+            check_gradient_health=False,
+        )

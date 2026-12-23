@@ -14,6 +14,7 @@ from pyhgf.model.hybrid import DeepNetworkAdapter
 from pyhgf.typing.vectorised import LayerStack
 from pyhgf.updates.vectorised.learning import (
     resolve_synaptic_uncertainty_settings,
+    synaptic_uncertainty_precision_gradients,
     synaptic_uncertainty_vectors,
     vectorised_synaptic_uncertainty_update,
 )
@@ -316,7 +317,7 @@ def test_layer_stack_shapes():
 
 
 def test_vectors_of_hidden_and_clamped_continuous_children():
-    """The vectors read the precisions that the update sweep left on the layers."""
+    """Above a continuous observed layer, the evidence is that of the update sweep."""
     net = (
         DeepNetwork(coupling_fn=jnp.tanh)
         .add_layer(size=2, precision=3.0, expected_precision=3.0)
@@ -343,7 +344,9 @@ def test_vectors_of_hidden_and_clamped_continuous_children():
     np.testing.assert_allclose(h[-1], 1.0)
     assert np.all(np.asarray(observed.expected_precision) < 3.0)
 
-    # Hidden child: the evidence it received against its predicted precision.
+    # Hidden child: the evidence it received against its predicted precision. The
+    # evidence carried from the observed layer is the difference of the precisions
+    # that the update sweep left on the child.
     e, s, h = vectors[2]
     np.testing.assert_allclose(
         s,
@@ -400,6 +403,48 @@ def test_vectors_of_a_clamped_discrete_child(kind):
     e, s, _ = synaptic_uncertainty_vectors(swept(False))[1]
     np.testing.assert_allclose(s, curvature, rtol=1e-5)
     np.testing.assert_allclose(e, residual, rtol=1e-5, atol=1e-7)
+
+
+@pytest.mark.parametrize("mean_field_updates", [False, True])
+def test_evidence_above_a_categorical_layer(mean_field_updates):
+    r"""The evidence of a hidden unit starts from the curvature of the likelihood.
+
+    A categorical observed layer enters the update sweep with a precision of one per
+    unit. The evidence of the hidden layer above it is carried from the curvature of
+    the likelihood instead, :math:`\pi^y_b = A_b^2 \sum_a W_{ab}^2 \hat{s}_a`, which is
+    below the difference :math:`\pi_b - \hat{\pi}_b` that the update sweep leaves.
+    With ``mean_field_updates``, the vectors keep that difference.
+    """
+    net = (
+        DeepNetwork(coupling_fn=jnp.tanh, mean_field_updates=mean_field_updates)
+        .add_layer(3, kind="categorical")
+        .add_layer(size=4, volatility_parent=False)
+        .add_layer(size=2)
+        .weight_initialisation("xavier", key=jax.random.key(2))
+        .install_weight_belief(prior_variance=0.2)
+    )
+    swept = _update_sweep(
+        _prediction_sweep(net.state, jnp.array([0.4, -0.9])), jnp.array([0.0, 1.0, 0.0])
+    )
+    hidden = swept.layers[1].state
+    vectors = synaptic_uncertainty_vectors(swept)
+    slope = 1.0 - jnp.tanh(hidden.expected_mean) ** 2
+    carried = slope**2 * jnp.matmul(
+        vectors[1][1], swept.layers[1].weights_mean[:, :4] ** 2
+    )
+    swept_difference = hidden.precision - hidden.expected_precision
+    assert np.all(np.asarray(carried) < 0.5 * np.asarray(swept_difference))
+
+    evidence = swept_difference if mean_field_updates else carried
+    softening = hidden.expected_precision / (hidden.expected_precision + evidence)
+    e, s, _ = vectors[2]
+    np.testing.assert_allclose(s, evidence * softening, rtol=1e-5)
+    np.testing.assert_allclose(
+        e,
+        hidden.precision * (hidden.mean - hidden.expected_mean) * softening,
+        rtol=1e-5,
+        atol=1e-7,
+    )
 
 
 @pytest.mark.parametrize("feedforward_uncertainty", [False, True])
@@ -762,3 +807,95 @@ def test_a_layer_stack_learns_as_its_unrolled_layers():
         np.testing.assert_allclose(p, p_ref, rtol=2e-4, atol=1e-9)
         np.testing.assert_allclose(w, w_one, rtol=1e-6)
         np.testing.assert_allclose(p, p_one, rtol=1e-6)
+
+
+def test_precision_gradient_descends_the_surprise_through_the_precision():
+    """The precision gradient is that of the surprise with the errors held fixed.
+
+    The surprise of the observations is rebuilt from the marginal predicted precisions
+    that the rule reads after a pair of sweeps, and differentiated by finite
+    differences. With the setting, the step of every mean is the step without it less
+    the learning rate times the gradient over the updated precision.
+    """
+    x, y = jnp.array([0.4, -0.9]), jnp.array([0.3, -0.5])
+
+    def build():
+        return (
+            DeepNetwork(coupling_fn=jnp.tanh, feedforward_uncertainty=True)
+            .add_layer(size=2, precision=3.0, expected_precision=3.0)
+            .add_layer(size=4, volatility_parent=False)
+            .add_layer(size=2)
+            .weight_initialisation("xavier", key=jax.random.key(2))
+            .install_weight_belief(prior_variance=0.2)
+        )
+
+    state = build().state
+
+    def predict(weights):
+        layers = (state.layers[0],) + tuple(
+            dataclasses.replace(layer, weights_mean=matrix)
+            for layer, matrix in zip(state.layers[1:], weights)
+        )
+        return _prediction_sweep(dataclasses.replace(state, layers=layers), x)
+
+    weights = tuple(layer.weights_mean for layer in state.layers[1:])
+    swept = _update_sweep(predict(weights), y)
+    gradients = synaptic_uncertainty_precision_gradients(swept, predict)
+    assert gradients[0] is None
+    error = swept.layers[0].state.mean - swept.layers[0].state.expected_mean
+
+    def surprise(weights):
+        precision = synaptic_uncertainty_vectors(_update_sweep(predict(weights), y))[1][
+            1
+        ]
+        return 0.5 * jnp.sum(precision * error**2 - jnp.log(precision))
+
+    step = 1e-3 if weights[0].dtype == jnp.float32 else 1e-6
+    for index, (matrix, gradient) in enumerate(zip(weights, gradients[1:])):
+        assert float(jnp.max(jnp.abs(gradient))) > 0.0
+        for entry in [(0, 0), (1, 1)]:
+            shift = jnp.zeros_like(matrix).at[entry].set(step)
+            above = weights[:index] + (matrix + shift,) + weights[index + 1 :]
+            below = weights[:index] + (matrix - shift,) + weights[index + 1 :]
+            np.testing.assert_allclose(
+                gradient[entry],
+                (surprise(above) - surprise(below)) / (2 * step),
+                rtol=2e-2,
+                atol=1e-5,
+            )
+
+    kwargs = {"window": 50.0, "prior_variance": 0.2, "learning_rate": 2.0}
+    plain, with_gradient = build(), build()
+    plain.fit(
+        x=x[None],
+        y=y[None],
+        learning_kind="synaptic_uncertainty",
+        learning_kwargs=kwargs,
+    )
+    with_gradient.fit(
+        x=x[None],
+        y=y[None],
+        learning_kind="synaptic_uncertainty",
+        learning_kwargs={**kwargs, "precision_gradient": True},
+    )
+    for layer, reference, gradient in zip(
+        with_gradient.state.layers[1:], plain.state.layers[1:], gradients[1:]
+    ):
+        np.testing.assert_allclose(
+            layer.weights_precision_delta, reference.weights_precision_delta
+        )
+        np.testing.assert_allclose(
+            layer.weights_mean - reference.weights_mean,
+            -2.0 * gradient / (5.0 + layer.weights_precision_delta),
+            rtol=1e-3,
+            atol=1e-6,
+        )
+
+    # The batch-synchronous path does not run the prediction sweep per weight.
+    with pytest.raises(NotImplementedError, match="online"):
+        build().batch_update(
+            x=np.asarray(x[None]),
+            y=np.asarray(y[None]),
+            learning_kind="synaptic_uncertainty",
+            learning_kwargs={**kwargs, "precision_gradient": True},
+        )

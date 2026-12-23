@@ -66,6 +66,7 @@ from pyhgf.updates.vectorised.learning.synaptic_uncertainty import (
     SYNAPTIC_UNCERTAINTY_DEFAULTS,
     SynapticUncertaintySettings,
     resolve_synaptic_uncertainty_settings,
+    synaptic_uncertainty_precision_gradients,
     synaptic_uncertainty_vectors,
     vectorised_synaptic_uncertainty_update,
 )
@@ -105,6 +106,7 @@ __all__ = [
     "resolve_kalman_settings",
     "resolve_kronecker_settings",
     "resolve_synaptic_uncertainty_settings",
+    "synaptic_uncertainty_precision_gradients",
     "synaptic_uncertainty_vectors",
     "variational_gradient_vectors",
     "vectorised_backprop_gradient",
