@@ -411,9 +411,11 @@ def test_evidence_above_a_categorical_layer(mean_field_updates):
 
     A categorical observed layer enters the update sweep with a precision of one per
     unit. The evidence of the hidden layer above it is carried from the curvature of
-    the likelihood instead, :math:`\pi^y_b = A_b^2 \sum_a W_{ab}^2 \hat{s}_a`, which is
-    below the difference :math:`\pi_b - \hat{\pi}_b` that the update sweep leaves.
-    With ``mean_field_updates``, the vectors keep that difference.
+    the likelihood instead, :math:`\pi^y_b = A_b^2\, W_{\cdot b}^\top (F^{-1} +
+    V)^{-1} W_{\cdot b}` with :math:`F` the Fisher information of the logits and
+    :math:`V` their variance under the weight belief, which is below the difference
+    :math:`\pi_b - \hat{\pi}_b` that the update sweep leaves. With
+    ``mean_field_updates``, the vectors keep that difference.
     """
     net = (
         DeepNetwork(coupling_fn=jnp.tanh, mean_field_updates=mean_field_updates)
@@ -429,9 +431,14 @@ def test_evidence_above_a_categorical_layer(mean_field_updates):
     hidden = swept.layers[1].state
     vectors = synaptic_uncertainty_vectors(swept)
     slope = 1.0 - jnp.tanh(hidden.expected_mean) ** 2
-    carried = slope**2 * jnp.matmul(
-        vectors[1][1], swept.layers[1].weights_mean[:, :4] ** 2
-    )
+    probabilities = np.asarray(swept.layers[0].state.expected_mean, dtype=float)
+    weights = np.asarray(swept.layers[1].weights_mean[:, :4], dtype=float)
+    fisher = np.diag(probabilities) - np.outer(probabilities, probabilities)
+    # Variance of the logits: the prior variance of the weights, over the parents and
+    # the constant input.
+    variance = 0.2 * (float(jnp.sum(jnp.tanh(hidden.expected_mean) ** 2)) + 1.0)
+    attenuated = np.linalg.solve(np.eye(3) + variance * fisher, fisher)
+    carried = slope**2 * np.diagonal(weights.T @ attenuated @ weights)
     swept_difference = hidden.precision - hidden.expected_precision
     assert np.all(np.asarray(carried) < 0.5 * np.asarray(swept_difference))
 
@@ -444,6 +451,70 @@ def test_evidence_above_a_categorical_layer(mean_field_updates):
         hidden.precision * (hidden.mean - hidden.expected_mean) * softening,
         rtol=1e-5,
         atol=1e-7,
+    )
+
+
+def test_evidence_of_a_softmax_is_the_hessian_of_its_likelihood():
+    """With known weights, the evidence is the curvature of the log-likelihood.
+
+    The reference is the diagonal of the Hessian of the categorical surprise with
+    respect to the activations of the hidden layer, by automatic differentiation. The
+    coupling function is the identity, so the slope is one.
+    """
+    x, y = jnp.array([0.4, -0.9]), jnp.array([0.0, 0.0, 1.0, 0.0])
+    net = (
+        DeepNetwork(predict_precision=False)
+        .add_layer(4, kind="categorical")
+        .add_layer(size=3, volatility_parent=False)
+        .add_layer(size=2)
+        .weight_initialisation("xavier", key=jax.random.key(5))
+        .install_weight_belief(prior_variance=0.2)
+    )
+    swept = _update_sweep(_prediction_sweep(net.state, x), y)
+    _, s, _ = synaptic_uncertainty_vectors(swept)[2]
+    # Inverts s = expected * evidence / (expected + evidence).
+    expected = swept.layers[1].state.expected_precision
+    evidence = s * expected / (expected - s)
+    weights = swept.layers[1].weights_mean
+
+    def surprise(activations):
+        logits = weights[:, :3] @ activations + weights[:, 3]
+        return -jnp.sum(y * jax.nn.log_softmax(logits))
+
+    hessian = jax.hessian(surprise)(swept.layers[1].state.expected_mean)
+    np.testing.assert_allclose(evidence, jnp.diagonal(hessian), rtol=1e-4)
+
+
+@pytest.mark.parametrize("predict_precision", [False, True])
+def test_a_common_shift_of_the_logits_carries_no_evidence(predict_precision):
+    """A parent that moves every logit alike does not change the probabilities.
+
+    Adding a constant to the weights of a parent across the classes leaves the evidence
+    of that parent unchanged, and equal weights give none.
+    """
+    x, y = jnp.array([0.4, -0.9]), jnp.array([0.0, 1.0, 0.0])
+    weights = jnp.array([[0.3, -0.5, 0.7], [-0.2, 0.4, 0.7], [0.6, 0.1, 0.7]])
+
+    def evidence(shift):
+        net = (
+            DeepNetwork(predict_precision=predict_precision)
+            .add_layer(3, kind="categorical")
+            .add_layer(size=3, volatility_parent=False, add_constant_input=False)
+            .add_layer(size=2, add_constant_input=False)
+            .weight_initialisation("xavier", key=jax.random.key(1))
+            .install_weight_belief(prior_variance=0.2)
+        )
+        _set_weights(net, 1, weights + shift)
+        swept = _update_sweep(_prediction_sweep(net.state, x), y)
+        _, s, _ = synaptic_uncertainty_vectors(swept)[2]
+        expected = swept.layers[1].state.expected_precision
+        return np.asarray(s * expected / (expected - s))
+
+    reference = evidence(0.0)
+    assert np.all(reference[:2] > 1e-3)
+    np.testing.assert_allclose(reference[2], 0.0, atol=1e-7)
+    np.testing.assert_allclose(
+        evidence(jnp.array([1.5, -2.0, 0.0])), reference, rtol=1e-3, atol=1e-7
     )
 
 
