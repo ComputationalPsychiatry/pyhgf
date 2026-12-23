@@ -118,10 +118,29 @@ def resolve_synaptic_uncertainty_settings(
     function of the parent, and :math:`\bar{\pi}_{a|b}` the predicted precision of the
     child given this parent alone (:func:`pyhgf.math.relaxed_edge_factors`). A clamped
     continuous child is observed exactly and contributes
-    :math:`\pi^{\mathrm{eff}}_{a|b} = \bar{\pi}_{a|b}`. A clamped binary or
-    categorical child contributes its :math:`\hat{s}_a`, the curvature of its
-    likelihood attenuated by the variance of its logit
-    (:func:`synaptic_uncertainty_vectors`). This is the precision update of the
+    :math:`\pi^{\mathrm{eff}}_{a|b} = \bar{\pi}_{a|b}`. A clamped binary child
+    contributes its :math:`\hat{s}_a`, the curvature of its likelihood attenuated by
+    the variance of its logit (:func:`synaptic_uncertainty_vectors`). The classes of a
+    clamped categorical layer are coupled by the softmax, and the layer sends its parent
+    the message of all of them together:
+
+    .. math::
+
+        \pi^y_b = A_b^2 \sum_a q_a \big( W_{ab} - \bar{W}_b \big)^2,
+        \qquad
+        q_a = \frac{\hat{p}_a}{1 + \hat{p}_a V_a},
+        \qquad
+        \bar{W}_b = \frac{\sum_a q_a W_{ab}}{\sum_a q_a},
+
+    with :math:`\hat{p}` the predicted probabilities and :math:`V_a` the variance that
+    the weights give the logit of class :math:`a`. This is
+    :math:`A_b^2\, W_{\cdot b}^\top (I + F V)^{-1} F\, W_{\cdot b}`, with
+    :math:`F = \operatorname{diag}(\hat{p}) - \hat{p} \hat{p}^\top` the Fisher
+    information of the likelihood with respect to the logits and
+    :math:`V = \operatorname{diag}(V_a)`. A parent that moves every logit by the same
+    amount leaves the probabilities unchanged and receives no evidence.
+
+    The recursion is the precision update of the
     posterior-step relaxation
     (:func:`~pyhgf.updates.vectorised.volatile.posterior.vectorised_posterior_update_precision_value_level`)
     with :math:`\pi^y_a` carried from one layer to the next in place of the difference
@@ -131,7 +150,7 @@ def resolve_synaptic_uncertainty_settings(
     :math:`e_a = \hat{\pi}_a \delta_a`, with :math:`r_a = \hat{\pi}_a / \pi_a` the
     precision ratio. Above a categorical observed layer they differ: that layer enters
     the update sweep with a precision of one per unit, where the curvature of its
-    likelihood is :math:`\hat{p}_a (1 - \hat{p}_a)`. The recursion also forms no
+    likelihood is :math:`F`. The recursion also forms no
     difference of two precisions, so :math:`\hat{s}_a` keeps its relative accuracy
     where :math:`\pi^y_a` is below the rounding of :math:`\pi_a`.
 
@@ -358,7 +377,11 @@ def synaptic_uncertainty_vectors(network: VectorisedNetwork) -> tuple:
     The evidence :math:`\pi^y` of every layer is formed on the way up, from that of
     the layer below (the recursion of :func:`resolve_synaptic_uncertainty_settings`):
     the precisions that the update sweep wrote are read for the gradient only
-    (:math:`\pi_a \delta_a`). A bottom layer that is not clamped starts the recursion
+    (:math:`\pi_a \delta_a`). The layer above a clamped categorical layer receives the
+    message of the coupled classes, which is not the sum over the classes of
+    :math:`A_b^2 W_{ab}^2 \hat{s}_a`: :math:`\hat{s}_a` is the precision for the logit
+    of one class with the other logits known, and serves the weights of that class. A
+    bottom layer that is not clamped starts the recursion
     from :math:`\pi_a - \hat{\pi}_a`. With ``mean_field_updates``, the update sweep
     sends canonical messages in place of the relaxed ones, and every hidden child
     takes :math:`\pi^y_a = \pi_a - \hat{\pi}_a` from it.
@@ -423,7 +446,16 @@ def synaptic_uncertainty_vectors(network: VectorisedNetwork) -> tuple:
                     logit_variance = logit_variance + variance[:, -1]
             attenuation = 1.0 / (1.0 + curvature * logit_variance)
             e, s = error * attenuation, curvature * attenuation
-            edge_precision = s[:, None]
+            received = jnp.matmul(s, matrix**2)
+            if child_kind == "categorical":
+                # The softmax couples the classes: the evidence of a parent is the
+                # variance of its weights across the classes, written as a sum of
+                # squares so that no difference of two precisions is formed.
+                q = child_state.expected_mean / (
+                    1.0 + child_state.expected_mean * logit_variance
+                )
+                class_mean = jnp.matmul(q, matrix) / jnp.maximum(jnp.sum(q), _EPS)
+                received = jnp.matmul(q, (matrix - class_mean[None, :]) ** 2)
         elif child_is_input_layer:
             predicted_variance = 1.0 / child_state.expected_precision
             if _integrates_other_parents(
@@ -434,7 +466,7 @@ def synaptic_uncertainty_vectors(network: VectorisedNetwork) -> tuple:
                 )
             s = 1.0 / predicted_variance
             e = s * error
-            edge_precision = 1.0 / given_parent
+            received = jnp.sum(matrix**2 / given_parent, axis=0)
         else:
             expected = child_state.expected_precision
             if network.mean_field_updates:
@@ -447,7 +479,8 @@ def synaptic_uncertainty_vectors(network: VectorisedNetwork) -> tuple:
             edge_precision = evidence[:, None] / (
                 1.0 + evidence[:, None] * given_parent
             )
-        above = slope**2 * jnp.sum(matrix**2 * edge_precision, axis=0)
+            received = jnp.sum(matrix**2 * edge_precision, axis=0)
+        above = slope**2 * received
         if has_constant:
             h = jnp.append(h, 1.0)
         return tuple(jnp.where(jnp.isfinite(a), a, 0.0) for a in (e, s, h)), jnp.where(
