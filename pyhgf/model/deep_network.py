@@ -740,7 +740,11 @@ class DeepNetwork:
             with ``tonic_volatility=True``).
             Each value is broadcast to the layer's ``size``. Unknown names raise
             ``ValueError``. Defaults match ``LayerState.create`` and
-            ``LayerParams.create``.
+            ``LayerParams.create``. In a network without continuous layers, a
+            ``precision`` given to the input (top) layer is also its
+            ``expected_precision`` and its ``conditional_expected_precision``, unless
+            these are given too: no layer predicts the input layer, and
+            ``feedforward_uncertainty=True`` reads its expected precision.
 
         Returns
         -------
@@ -1106,6 +1110,16 @@ class DeepNetwork:
                 for k, v in overrides.items()
                 if k in _LAYER_STATE_FIELDS and (has_vol or k not in _VOL_STATE_FIELDS)
             }
+            if i == len(self.layer_sizes) - 1 and "precision" in state_overrides:
+                # No layer predicts the input layer: unless overridden, its expected
+                # precision is its precision, and so is the conditional one.
+                state_overrides.setdefault(
+                    "expected_precision", state_overrides["precision"]
+                )
+                state_overrides.setdefault(
+                    "conditional_expected_precision",
+                    state_overrides["expected_precision"],
+                )
             if state_overrides:
                 state = dataclasses.replace(state, **state_overrides)
             if self.layer_covariance and 0 < i < len(self.layer_sizes) - 1:

@@ -2549,6 +2549,60 @@ def test_layer_covariance_carries_the_observation_precision_unchanged():
             assert np.isfinite(np.asarray(layer.state.precision)).all()
 
 
+def test_input_layer_precision_sets_its_expected_precision():
+    """The precision of the input layer is also its expected precision.
+
+    An explicit expected precision takes over, and a layer stops being the input layer
+    when another one is added above it.
+    """
+    net = DeepNetwork().add_layer(size=2).add_layer(size=3, precision=5.0)
+    state = net.state.layers[-1].state
+    np.testing.assert_array_equal(state.precision, 5.0)
+    np.testing.assert_array_equal(state.expected_precision, 5.0)
+    np.testing.assert_array_equal(state.conditional_expected_precision, 5.0)
+
+    net.add_layer(size=2, precision=4.0, expected_precision=0.5)
+    hidden, top = (layer.state for layer in net.state.layers[1:])
+    np.testing.assert_array_equal(hidden.precision, 5.0)
+    np.testing.assert_array_equal(hidden.expected_precision, 1.0)
+    np.testing.assert_array_equal(hidden.conditional_expected_precision, 1.0)
+    np.testing.assert_array_equal(top.precision, 4.0)
+    np.testing.assert_array_equal(top.expected_precision, 0.5)
+    np.testing.assert_array_equal(top.conditional_expected_precision, 0.5)
+
+
+@pytest.mark.parametrize("layer_covariance", [False, True])
+@pytest.mark.parametrize("precision", [0.1, 1e4])
+def test_input_layer_precision_reaches_the_layer_below(layer_covariance, precision):
+    """The input layer propagates the variance its precision gives, at every sample.
+
+    Its precision stays the one it was given, below as above the default of one.
+    """
+    rng = np.random.default_rng(0)
+    x = rng.normal(size=(20, 2))
+    y = 0.1 * x
+    net = DeepNetwork(
+        coupling_fn=lambda v: v,
+        feedforward_uncertainty=True,
+        layer_covariance=layer_covariance,
+    )
+    for size in (2, 3):
+        net.add_layer(size=size, volatility_parent=False)
+    net.add_layer(size=2, precision=precision, volatility_parent=False)
+    predicted = prediction_sweep(net.state, jnp.asarray(x[0]))
+    hidden, top = predicted.layers[1:]
+    variance = 1.0 / np.asarray(hidden.state.conditional_expected_precision)
+    np.testing.assert_allclose(
+        1.0 / np.asarray(hidden.state.expected_precision),
+        variance + np.sum(top.weights_mean[:, :2] ** 2, axis=1) / precision,
+        rtol=1e-5,
+    )
+    net.fit(x, y, optimiser=optax.sgd(1e-3), check_gradient_health=False)
+    top = net.state.layers[-1].state
+    np.testing.assert_allclose(top.precision, precision, rtol=1e-6)
+    np.testing.assert_allclose(top.expected_precision, precision, rtol=1e-6)
+
+
 @pytest.mark.parametrize("kind", ["binary", "categorical", "continuous"])
 @pytest.mark.parametrize("n_below", [0, 1])
 def test_layer_covariance_accepts_volatile_layers_only(kind, n_below):
