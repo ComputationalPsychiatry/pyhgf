@@ -1169,15 +1169,16 @@ def _covariance_posteriors(
     (:func:`~pyhgf.updates.vectorised.volatile.covariance.posterior_covariance`) and
     passes its message on
     (:func:`~pyhgf.updates.vectorised.volatile.covariance.message_to_parent`). The top
-    element keeps its prior: the update sweep keeps it clamped to the predictors.
+    element keeps its prior, since the update sweep keeps it clamped to the predictors:
+    only the information vector it receives is computed.
 
     Returns
     -------
     tuple
         Per element: the posterior covariance, the deviation of the posterior mean from
         the expected mean, the posterior precision given the states of the value
-        parents, and the information vector received from below, ``None`` for the bottom
-        and the top elements.
+        parents, and the information vector received from below. The first three are
+        ``None`` for the bottom and the top elements, the last for the bottom element.
     """
     elements = network.layers
     top = len(elements) - 1
@@ -1200,6 +1201,7 @@ def _covariance_posteriors(
             information,
             jacobians[i],
         )
+    routed[top] = evidence.T @ information
     return posterior, deviation, conditional, routed
 
 
@@ -1238,7 +1240,8 @@ def _covariance_update_sweep(
     the posterior precision of every hidden layer given the states of its value parents
     (``conditional_precision``), which :func:`carry_precisions` carries, and the
     information vector it received (``routed_error``), which the weights that predict it
-    are learned from. The top element keeps its prior.
+    are learned from. The top element keeps its prior, and stores the information vector
+    it received for :func:`input_prediction_error`.
     """
     elements = list(network.layers)
     elements[0] = _set_bottom_observations(elements[0], y)
@@ -1285,6 +1288,10 @@ def _covariance_update_sweep(
         )
         elements[i] = dataclasses.replace(layer, state=new_state)
 
+    elements[-1] = dataclasses.replace(
+        elements[-1],
+        state=dataclasses.replace(elements[-1].state, routed_error=routed[-1]),
+    )
     return dataclasses.replace(network, layers=tuple(elements))
 
 
@@ -1409,6 +1416,20 @@ def _input_prediction_error(network: VectorisedNetwork) -> jnp.ndarray:
     top layer's posterior precision — the shift the belief actually made, rather
     than the raw message that drove it.
 
+    With ``network.layer_covariance`` the message is the information vector that the
+    covariance update sends to the top layer,
+
+    .. math::
+
+        \varepsilon_x = J^\top \bar{P}_a (\bar{P}_a + \Lambda_a)^{-1} \nu_a,
+
+    with :math:`J`, :math:`\bar{P}_a`, :math:`\Lambda_a` and :math:`\nu_a` those of the
+    child layer (see :mod:`pyhgf.updates.vectorised.volatile.covariance`). It does not
+    depend on the precision of the top layer. For linear layers it is the gradient of
+    the log density of the observations with respect to the predictors. The update sweep
+    stores it, so it is formed with the weights that predicted the observations, also
+    when a weight update follows the sweep.
+
     Must be called after the update sweep, so the child layer carries its
     posterior prediction error.
 
@@ -1430,6 +1451,8 @@ def _input_prediction_error(network: VectorisedNetwork) -> jnp.ndarray:
             "The network has a single layer: there is no layer below the "
             "input layer to route an error from."
         )
+    if network.layer_covariance:
+        return top.state.routed_error
     child_state, child_kind, child_is_input_layer = _child_view(network.layers[-2])
 
     weights = top.weights_mean

@@ -1122,14 +1122,15 @@ class DeepNetwork:
                 )
             if state_overrides:
                 state = dataclasses.replace(state, **state_overrides)
-            if self.layer_covariance and 0 < i < len(self.layer_sizes) - 1:
-                # The update sweep writes these fields on the hidden layers. They are
-                # allocated here since a scan over samples keeps the state's structure.
-                state = dataclasses.replace(
-                    state,
-                    conditional_precision=state.precision,
-                    routed_error=jnp.zeros(size),
-                )
+            if self.layer_covariance and i > 0:
+                # The update sweep writes the first field on every layer above the
+                # observed one, and the second on the hidden layers. They are allocated
+                # here since a scan over samples keeps the state's structure.
+                state = dataclasses.replace(state, routed_error=jnp.zeros(size))
+                if i < len(self.layer_sizes) - 1:
+                    state = dataclasses.replace(
+                        state, conditional_precision=state.precision
+                    )
 
             # Per-layer params with overrides
             param_kwargs = dict(_LAYER_PARAM_DEFAULTS)
@@ -2026,6 +2027,11 @@ class DeepNetwork:
         Because prediction errors follow the ``observed - predicted``
         convention, the result is the negative of the gradient of a
         squared-error loss with respect to the predictors.
+
+        With ``layer_covariance=True``, it is the message that the covariance update
+        sends to the input layer. It takes the predictors as known, whatever the
+        precision of the input layer, and for linear layers it is the gradient of the
+        log density of the observations with respect to the predictors.
 
         Returns
         -------

@@ -60,9 +60,11 @@ class LayerState(eqx.Module):
         The error message the layer received from the layer below, one value per node,
         which the weights predicting a hidden layer of a network with
         ``layer_covariance`` are learned from (see
-        :func:`~pyhgf.updates.vectorised.learning.learning_weights_vectorised`).
-        ``None`` (default) on every other layer, where it is the value prediction error
-        times the posterior precision.
+        :func:`~pyhgf.updates.vectorised.learning.learning_weights_vectorised`). On the
+        input layer of such a network, it is the error that
+        :func:`~pyhgf.utils.vectorised_belief_propagation.input_prediction_error`
+        returns. ``None`` (default) on every other layer, where it is the value
+        prediction error times the posterior precision.
     residual_variance :
         The variance of the residuals of the linearised coupling functions of the
         value parents, which the prediction counts in the conditional predicted

@@ -2417,6 +2417,53 @@ def test_layer_covariance_learns_from_the_error_sent_to_each_unit(
             evidence = weights[k - 1].T @ relaxed @ evidence @ weights[k - 1]
 
 
+@pytest.mark.parametrize("input_precision", [1.0, 1e12])
+@pytest.mark.parametrize("n_outputs", [2, 6])
+def test_layer_covariance_input_error_is_the_gradient_at_the_predictors(
+    n_outputs, input_precision
+):
+    """The input error is the gradient of the log density of the observations.
+
+    The reference takes the predictors of a linear network as known, so it does not
+    depend on the precision of the input layer.
+    """
+    state, weights, own, x, y = _linear_network(
+        4, True, n_outputs=n_outputs, input_precision=input_precision
+    )
+    mean, cov = _linear_network_moments(weights, own, x)
+    n = 3 * 4
+    swept = update_sweep(prediction_sweep(state, jnp.asarray(x)), jnp.asarray(y))
+    gradient = np.linalg.multi_dot(weights).T @ np.linalg.solve(
+        cov[n:, n:], y - mean[n:]
+    )
+    np.testing.assert_allclose(
+        input_prediction_error(swept), gradient, rtol=1e-4, atol=1e-5
+    )
+
+
+def test_layer_covariance_input_error_without_hidden_layers():
+    """The input error reads the weights that predicted, not the ones learned after.
+
+    With no hidden layer it is the precision-weighted prediction error routed back
+    through the weights and the slope of the coupling function.
+    """
+    net = DeepNetwork(
+        coupling_fn=jnp.tanh, feedforward_uncertainty=True, layer_covariance=True
+    )
+    net.add_layer(size=3, precision=2.0, volatility_parent=False).add_layer(size=2)
+    net = net.weight_initialisation("orthogonal", key=jax.random.key(0))
+    weights = np.asarray(net.state.layers[1].weights_mean)
+    x, y = np.array([0.4, -1.1]), np.array([1.0, 0.0, -0.5])
+    net.prediction(x).update(y, optimiser=optax.sgd(0.5))
+    assert np.abs(np.asarray(net.state.layers[1].weights_mean) - weights).max() > 0.1
+    error = y - weights[:, :2] @ np.tanh(x) - weights[:, 2]
+    np.testing.assert_allclose(
+        net.input_error(),
+        (1 - np.tanh(x) ** 2) * (weights[:, :2].T @ (2.0 * error)),
+        rtol=1e-5,
+    )
+
+
 def test_layer_covariance_leaves_a_unit_without_evidence_alone():
     """A unit the observations do not depend on keeps its precision and its weights.
 
