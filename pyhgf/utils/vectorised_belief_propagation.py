@@ -1068,6 +1068,12 @@ def _prediction_sweep(
     With ``network.update_input_layer``, the top element also gets its own precision
     prediction (:func:`_predict_top_precisions`) — the only part of it a parent could
     have supplied, had there been one.
+
+    With ``network.layer_covariance``, the expected precision of every element but the
+    top is one over the diagonal of its predicted covariance, which counts the
+    covariance of the parents (see
+    :mod:`pyhgf.updates.vectorised.volatile.covariance`). The covariance of the top
+    element is diagonal, one over its expected precision.
     """
     elements = list(network.layers)
     n_elements = len(elements)
@@ -1091,207 +1097,45 @@ def _prediction_sweep(
             coupling_moments=_volatile_coupling_moments(network),
         )
 
-    network = dataclasses.replace(network, layers=tuple(elements))
     if network.layer_covariance:
-        network = _apply_predicted_covariances(network)
-    return network
+        if any(isinstance(element, LayerStack) for element in elements):
+            raise NotImplementedError(
+                "layer_covariance does not support layer stacks; add the layers one by "
+                "one with add_layer."
+            )
+        if any(element.kind != "volatile" for element in elements):
+            raise NotImplementedError(
+                "layer_covariance requires every layer to be volatile (Gaussian)."
+            )
+        if not network.predict_precision:
+            raise NotImplementedError(
+                "layer_covariance requires predict_precision=True."
+            )
+        if network.coupling_moments != "taylor":
+            raise NotImplementedError(
+                "layer_covariance requires coupling_moments='taylor'."
+            )
+        # Square root of the predicted covariance of each element, top down.
+        factor = jnp.diag(1.0 / jnp.sqrt(elements[-1].state.expected_precision))
+        for i in range(n_elements - 1, 0, -1):
+            parent, state = elements[i], elements[i - 1].state
+            _, slope, _ = Coupling.from_callable(parent.coupling_fn).linearise(
+                parent.state.expected_mean, 1.0 / parent.state.expected_precision
+            )
+            jacobian = parent.weights_mean[:, : slope.shape[-1]] * slope[None, :]
+            factor = predicted_factor(
+                state.conditional_expected_precision, jacobian, factor
+            )
+            expected = 1.0 / jnp.sum(factor**2, axis=1)
+            # The effective precision is the volatility times the expected precision.
+            effective = state.effective_precision * expected / state.expected_precision
+            elements[i - 1] = dataclasses.replace(
+                elements[i - 1],
+                state=dataclasses.replace(
+                    state, expected_precision=expected, effective_precision=effective
+                ),
+            )
 
-
-# ---------------------------------------------------------------------------
-# Covariance within layers
-# ---------------------------------------------------------------------------
-
-
-def _covariance_predictions(network: VectorisedNetwork) -> tuple[list, list]:
-    r"""Jacobians and square roots of the predicted covariances of every element.
-
-    Element :math:`i` is predicted from element :math:`i + 1` with the Jacobian
-    :math:`J_i = W \operatorname{diag}(g'(\hat{\mu}_{i+1}))`, and its predicted
-    covariance is :math:`\hat{\Sigma}_i = \bar{P}_i^{-1} + J_i \hat{\Sigma}_{i+1}
-    J_i^\top`, held as a square root :math:`\hat{L}_i` with :math:`\hat{\Sigma}_i =
-    \hat{L}_i \hat{L}_i^\top`
-    (:func:`~pyhgf.updates.vectorised.volatile.covariance.predicted_factor`). The top
-    element's covariance is diagonal, one over its expected precision. Everything is
-    read from fields the update sweep leaves unchanged.
-
-    Returns
-    -------
-    tuple
-        The Jacobians, one per element but the top, and the square roots of the
-        predicted covariances, one per element.
-    """
-    elements = network.layers
-    if any(isinstance(element, LayerStack) for element in elements):
-        raise NotImplementedError(
-            "layer_covariance does not support layer stacks; add the layers one by "
-            "one with add_layer."
-        )
-    if any(element.kind != "volatile" for element in elements):
-        raise NotImplementedError(
-            "layer_covariance requires every layer to be volatile (Gaussian)."
-        )
-    if not network.predict_precision:
-        raise NotImplementedError("layer_covariance requires predict_precision=True.")
-    if network.coupling_moments != "taylor":
-        raise NotImplementedError(
-            "layer_covariance requires coupling_moments='taylor'."
-        )
-    top = len(elements) - 1
-    jacobians = []
-    for i in range(top):
-        parent = elements[i + 1]
-        n_parents = parent.state.expected_mean.shape[-1]
-        _, slope, _ = Coupling.from_callable(parent.coupling_fn).linearise(
-            parent.state.expected_mean, 1.0 / parent.state.expected_precision
-        )
-        jacobians.append(parent.weights_mean[:, :n_parents] * slope[None, :])
-    factors: list = [None] * (top + 1)
-    factors[top] = jnp.diag(1.0 / jnp.sqrt(elements[top].state.expected_precision))
-    for i in range(top - 1, -1, -1):
-        factors[i] = predicted_factor(
-            elements[i].state.conditional_expected_precision,
-            jacobians[i],
-            factors[i + 1],
-        )
-    return jacobians, factors
-
-
-def _covariance_posteriors(
-    network: VectorisedNetwork, jacobians: list, factors: list
-) -> tuple[list, list, list, list]:
-    r"""Posterior covariances and mean deviations of every hidden element.
-
-    The observations, clamped on the bottom element, send the evidence matrix
-    :math:`J_0^\top P_0 J_0` and the information vector
-    :math:`J_0^\top P_0 (y - \hat{\mu}_0)` up, with :math:`P_0` the observation
-    precision, as the square roots :math:`P_0^{1/2} J_0` and :math:`P_0^{1/2} (y -
-    \hat{\mu}_0)`. Each hidden element combines them with its predicted covariance
-    (:func:`~pyhgf.updates.vectorised.volatile.covariance.posterior_covariance`) and
-    passes its message on
-    (:func:`~pyhgf.updates.vectorised.volatile.covariance.message_to_parent`). The top
-    element keeps its prior, since the update sweep keeps it clamped to the predictors:
-    only the information vector it receives is computed.
-
-    Returns
-    -------
-    tuple
-        Per element: the posterior covariance, the deviation of the posterior mean from
-        the expected mean, the posterior precision given the states of the value
-        parents, and the information vector received from below. The first three are
-        ``None`` for the bottom and the top elements, the last for the bottom element.
-    """
-    elements = network.layers
-    top = len(elements) - 1
-    observed = elements[0].state
-    scale = jnp.sqrt(observed.conditional_expected_precision)
-    posterior: list = [None] * (top + 1)
-    deviation: list = [None] * (top + 1)
-    conditional: list = [None] * (top + 1)
-    routed: list = [None] * (top + 1)
-    evidence = scale[:, None] * jacobians[0]
-    information = scale * (observed.mean - observed.expected_mean)
-    for i in range(1, top):
-        posterior[i], deviation[i] = posterior_covariance(
-            factors[i], evidence, information
-        )
-        routed[i] = evidence.T @ information
-        evidence, information, conditional[i] = message_to_parent(
-            elements[i].state.conditional_expected_precision,
-            evidence,
-            information,
-            jacobians[i],
-        )
-    routed[top] = evidence.T @ information
-    return posterior, deviation, conditional, routed
-
-
-def _apply_predicted_covariances(network: VectorisedNetwork) -> VectorisedNetwork:
-    """Write the diagonal of each predicted covariance as the expected precision.
-
-    The expected precision of every element but the top becomes one over the diagonal of
-    its predicted covariance, which counts the covariance of the parents. The effective
-    precision, the product of the volatility and the expected precision, is rescaled
-    with it.
-    """
-    _, factors = _covariance_predictions(network)
-    elements = list(network.layers)
-    for i in range(len(elements) - 1):
-        state = elements[i].state
-        expected = 1.0 / jnp.sum(factors[i] ** 2, axis=1)
-        effective = state.effective_precision * expected / state.expected_precision
-        elements[i] = dataclasses.replace(
-            elements[i],
-            state=dataclasses.replace(
-                state, expected_precision=expected, effective_precision=effective
-            ),
-        )
-    return dataclasses.replace(network, layers=tuple(elements))
-
-
-def _covariance_update_sweep(
-    network: VectorisedNetwork, y: jnp.ndarray, *, time_step: float = 1.0
-) -> VectorisedNetwork:
-    """Bottom-up update with a covariance matrix per layer.
-
-    Clamps the observations, computes the observed layer's prediction error, then sets
-    every hidden layer to its posterior mean and to the precision one over the diagonal
-    of its posterior covariance (:func:`_covariance_posteriors`), and computes its
-    prediction errors and volatility update as the diagonal sweep does. It also stores
-    the posterior precision of every hidden layer given the states of its value parents
-    (``conditional_precision``), which :func:`carry_precisions` carries, and the
-    information vector it received (``routed_error``), which the weights that predict it
-    are learned from. The top element keeps its prior, and stores the information vector
-    it received for :func:`input_prediction_error`.
-    """
-    elements = list(network.layers)
-    elements[0] = _set_bottom_observations(elements[0], y)
-    elements[0] = _leaf_pe(
-        elements[0],
-        volatility_updates=network.volatility_updates,
-        max_posterior_precision=network.max_posterior_precision,
-        time_step=time_step,
-        feedforward_uncertainty=network.feedforward_uncertainty,
-    )
-    network = dataclasses.replace(network, layers=tuple(elements))
-    jacobians, factors = _covariance_predictions(network)
-    posterior, deviation, conditional, routed = _covariance_posteriors(
-        network, jacobians, factors
-    )
-
-    for i in range(1, len(elements) - 1):
-        layer = elements[i]
-        state = layer.state
-        precision = jnp.clip(
-            1.0 / jnp.diag(posterior[i]),
-            state.expected_precision,
-            network.max_posterior_precision,
-        )
-        new_state = dataclasses.replace(
-            state,
-            mean=state.expected_mean + deviation[i],
-            precision=precision,
-            conditional_precision=jnp.clip(
-                conditional[i],
-                state.conditional_expected_precision,
-                network.max_posterior_precision,
-            ),
-            routed_error=routed[i],
-        )
-        new_state = vectorised_layer_prediction_error(
-            layer=new_state,
-            params=layer.params,
-            volatility_updates=network.volatility_updates,
-            time_step=time_step,
-            has_volatility_parent=layer.has_volatility_parent,
-            max_posterior_precision=network.max_posterior_precision,
-            feedforward_uncertainty=network.feedforward_uncertainty,
-        )
-        elements[i] = dataclasses.replace(layer, state=new_state)
-
-    elements[-1] = dataclasses.replace(
-        elements[-1],
-        state=dataclasses.replace(elements[-1].state, routed_error=routed[-1]),
-    )
     return dataclasses.replace(network, layers=tuple(elements))
 
 
@@ -1312,11 +1156,17 @@ def _update_sweep(
     observed inputs that the weight update reads back, so its value is not the
     network's to revise, only its precision is.
 
-    With ``network.layer_covariance`` the hidden layers are updated with a covariance
-    matrix each (:func:`_covariance_update_sweep`).
+    With ``network.layer_covariance``, the hidden layers are updated with a covariance
+    matrix each. The observations send an evidence matrix and an information vector up,
+    held as square roots, and every hidden layer combines them with its predicted
+    covariance (see :mod:`pyhgf.updates.vectorised.volatile.covariance`). Its posterior
+    precision is one over the diagonal of its posterior covariance. It also stores its
+    posterior precision given the states of its value parents
+    (``conditional_precision``), which :func:`carry_precisions` carries, and the
+    information vector it received (``routed_error``), which the weights that predict it
+    are learned from. The top element keeps its prior, and stores the information vector
+    it received for :func:`input_prediction_error`.
     """
-    if network.layer_covariance:
-        return _covariance_update_sweep(network, y, time_step=time_step)
     elements = list(network.layers)
     n_elements = len(elements)
 
@@ -1329,6 +1179,76 @@ def _update_sweep(
         time_step=time_step,
         feedforward_uncertainty=network.feedforward_uncertainty,
     )
+
+    if network.layer_covariance:
+        # Jacobian of each prediction and square root of each predicted covariance, top
+        # down, from fields that the update leaves unchanged.
+        jacobians: list = [None] * (n_elements - 1)
+        factors: list = [None] * n_elements
+        factors[-1] = jnp.diag(1.0 / jnp.sqrt(elements[-1].state.expected_precision))
+        for i in range(n_elements - 1, 0, -1):
+            parent = elements[i]
+            _, slope, _ = Coupling.from_callable(parent.coupling_fn).linearise(
+                parent.state.expected_mean, 1.0 / parent.state.expected_precision
+            )
+            jacobians[i - 1] = (
+                parent.weights_mean[:, : slope.shape[-1]] * slope[None, :]
+            )
+            factors[i - 1] = predicted_factor(
+                elements[i - 1].state.conditional_expected_precision,
+                jacobians[i - 1],
+                factors[i],
+            )
+
+        # Square roots of the evidence matrix and of the information vector, bottom up.
+        observed = elements[0].state
+        scale = jnp.sqrt(observed.conditional_expected_precision)
+        evidence = scale[:, None] * jacobians[0]
+        information = scale * (observed.mean - observed.expected_mean)
+        for i in range(1, n_elements - 1):
+            layer, state = elements[i], elements[i].state
+            covariance, deviation = posterior_covariance(
+                factors[i], evidence, information
+            )
+            routed_error = evidence.T @ information
+            evidence, information, conditional_precision = message_to_parent(
+                state.conditional_expected_precision,
+                evidence,
+                information,
+                jacobians[i],
+            )
+            new_state = dataclasses.replace(
+                state,
+                mean=state.expected_mean + deviation,
+                precision=jnp.clip(
+                    1.0 / jnp.diag(covariance),
+                    state.expected_precision,
+                    network.max_posterior_precision,
+                ),
+                conditional_precision=jnp.clip(
+                    conditional_precision,
+                    state.conditional_expected_precision,
+                    network.max_posterior_precision,
+                ),
+                routed_error=routed_error,
+            )
+            new_state = vectorised_layer_prediction_error(
+                layer=new_state,
+                params=layer.params,
+                volatility_updates=network.volatility_updates,
+                time_step=time_step,
+                has_volatility_parent=layer.has_volatility_parent,
+                max_posterior_precision=network.max_posterior_precision,
+                feedforward_uncertainty=network.feedforward_uncertainty,
+            )
+            elements[i] = dataclasses.replace(layer, state=new_state)
+        elements[-1] = dataclasses.replace(
+            elements[-1],
+            state=dataclasses.replace(
+                elements[-1].state, routed_error=evidence.T @ information
+            ),
+        )
+        return dataclasses.replace(network, layers=tuple(elements))
 
     # Interleaved bottom-up posterior update + prediction error on every
     # interior element.
