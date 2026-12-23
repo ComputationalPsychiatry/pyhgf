@@ -2677,7 +2677,7 @@ def test_layer_covariance_sweep_rejects_unsupported_states():
 
 
 def test_layer_covariance_requirements():
-    """``layer_covariance`` needs predicted uncertainty and online learning."""
+    """``layer_covariance`` needs predicted precisions and Taylor coupling moments."""
     with pytest.raises(ValueError, match="feedforward_uncertainty=True"):
         DeepNetwork(layer_covariance=True)
     with pytest.raises(ValueError, match="update_input_layer=False"):
@@ -2711,5 +2711,137 @@ def test_layer_covariance_requirements():
         np.isfinite(np.asarray(layer.weights_mean)).all()
         for layer in net.state.layers[1:]
     )
-    with pytest.raises(NotImplementedError, match="online learning"):
-        net.batch_update(x, y, optimiser=optax.sgd(1e-2))
+
+
+def _deep_covariance_network(stacked, width=6, layer_covariance=True):
+    """Build a network of six identical hidden layers with a covariance per layer.
+
+    With ``stacked``, the five hidden layers above the first form one ``LayerStack``.
+    Returns the network with 4 inputs, 3 outputs and orthogonal weights.
+    """
+    net = DeepNetwork(
+        coupling_fn=jax.nn.leaky_relu,
+        feedforward_uncertainty=True,
+        layer_covariance=layer_covariance,
+    )
+    net.add_layer(size=3, volatility_parent=False).add_layer(size=width)
+    if stacked:
+        net.add_layer_stack([width] * 5)
+    else:
+        for _ in range(5):
+            net.add_layer(size=width)
+    net.add_layer(size=4, precision=1e4, volatility_parent=False)
+    return net.weight_initialisation("orthogonal", key=jax.random.key(0))
+
+
+_LEARNING_KINDS = [
+    ("standard", {"optimiser": optax.sgd(1e-2)}),
+    ("precision_weighted", {"optimiser": optax.sgd(1e-2)}),
+    ("synaptic_uncertainty", {"learning_kwargs": {"window": 100}}),
+]
+
+
+@pytest.mark.parametrize("learning_kind, learning", _LEARNING_KINDS)
+def test_layer_covariance_stack_matches_the_unrolled_layers(learning_kind, learning):
+    """A stack of hidden layers gives the beliefs and the weights of unrolled layers.
+
+    The sweeps scan the five slices of the stack. After twenty online samples, every
+    slice holds the state and the weights of the layer it stands for, under every
+    learning kind.
+    """
+    rng = np.random.default_rng(0)
+    x = rng.normal(size=(20, 4)).astype(np.float32)
+    y = np.tanh(x @ rng.normal(size=(4, 3))).astype(np.float32)
+    unrolled, scanned = (_deep_covariance_network(stacked) for stacked in (False, True))
+    assert [type(element).__name__ for element in scanned.state.layers] == [
+        "Layer",
+        "Layer",
+        "LayerStack",
+        "Layer",
+    ]
+    for net in (unrolled, scanned):
+        net.fit(x, y, learning_kind=learning_kind, **learning)
+    stack = scanned.state.layers[2]
+    fields = (
+        "mean",
+        "precision",
+        "expected_precision",
+        "conditional_precision",
+        "routed_error",
+        "mean_vol",
+    )
+    for k in range(5):
+        layer = unrolled.state.layers[2 + k]
+        np.testing.assert_allclose(
+            stack.weights_mean[k], layer.weights_mean, rtol=1e-3, atol=1e-5
+        )
+        for name in fields:
+            np.testing.assert_allclose(
+                getattr(stack.state, name)[k],
+                getattr(layer.state, name),
+                rtol=1e-3,
+                atol=1e-5,
+                err_msg=f"slice {k}, {name}",
+            )
+    for k in (1, 3):
+        np.testing.assert_allclose(
+            scanned.state.layers[k].weights_mean,
+            unrolled.state.layers[k if k == 1 else 7].weights_mean,
+            rtol=1e-3,
+            atol=1e-5,
+        )
+
+
+@pytest.mark.parametrize("learning_kind, learning", _LEARNING_KINDS)
+def test_layer_covariance_with_one_unit_learns_the_same_weights(
+    learning_kind, learning
+):
+    """With one node per layer, every learning kind gives the diagonal weights.
+
+    The error message a node received is then its prediction error times its posterior
+    precision, which the diagonal updates learn from.
+    """
+    rng = np.random.default_rng(0)
+    x = rng.normal(size=(100, 1))
+    y = np.tanh(1.5 * x) + 0.1 * rng.normal(size=(100, 1))
+    weights = []
+    for layer_covariance in (False, True):
+        net = DeepNetwork(
+            coupling_fn=jax.nn.leaky_relu,
+            feedforward_uncertainty=True,
+            layer_covariance=layer_covariance,
+        )
+        net.add_layer(size=1, precision=2.0, volatility_parent=False)
+        for _ in range(2):
+            net.add_layer(size=1)
+        net.add_layer(size=1, precision=100.0, volatility_parent=False)
+        net.fit(x, y, learning_kind=learning_kind, **learning)
+        weights.append([layer.weights_mean for layer in net.state.layers[1:]])
+    diagonal, covariance = weights
+    for k in range(3):
+        assert np.abs(np.asarray(diagonal[k]) - 1.0).max() > 1e-3
+        np.testing.assert_allclose(covariance[k], diagonal[k], rtol=1e-3, atol=1e-4)
+
+
+@pytest.mark.parametrize("stacked", [False, True])
+def test_layer_covariance_batch_of_one_is_the_online_step(stacked):
+    """A batch update on one sample gives the weights of one online step.
+
+    The precisions that the layers carry match too, and a batch of several samples
+    leaves finite weights.
+    """
+    rng = np.random.default_rng(0)
+    x = rng.normal(size=(8, 4)).astype(np.float32)
+    y = np.tanh(x @ rng.normal(size=(4, 3))).astype(np.float32)
+    online, batched = (_deep_covariance_network(stacked) for _ in range(2))
+    initial = [np.asarray(layer.weights_mean) for layer in online.state.layers[1:]]
+    online.fit(x[:1], y[:1], optimiser=optax.sgd(1e-2), check_gradient_health=False)
+    batched.batch_update(x[:1], y[:1], optimiser=optax.sgd(1e-2))
+    layers = zip(online.state.layers[1:], batched.state.layers[1:], initial)
+    for a, b, start in layers:
+        assert np.abs(np.asarray(b.weights_mean) - start).max() > 1e-6
+        np.testing.assert_allclose(b.weights_mean, a.weights_mean, rtol=1e-5)
+        np.testing.assert_allclose(b.state.precision, a.state.precision, rtol=1e-5)
+    batched.batch_update(x, y, optimiser=optax.sgd(1e-2))
+    for layer in batched.state.layers[1:]:
+        assert np.isfinite(np.asarray(layer.weights_mean)).all()

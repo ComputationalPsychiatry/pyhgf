@@ -89,7 +89,10 @@ def learning_weights_vectorised(
       This is the kind the weight-belief rule descends, and the only one it
       can: dividing it by the weight's own precision is the Gaussian
       posterior step, so both halves of that update read the same evidence.
-      It is *not* backprop parity.
+      It is *not* backprop parity. With ``layer_covariance``,
+      :math:`\delta\,\pi_a` is the routed error here too, and :math:`\xi_a` stays
+      the evidence that :func:`evidence_pullback` carries, which treats the nodes of
+      a layer as independent.
 
     A binary child drops the precision factor either way: its ``precision``
     field holds the Bernoulli variance :math:`p(1-p)`, which cancels through

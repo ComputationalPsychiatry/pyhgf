@@ -314,10 +314,13 @@ class DeepNetwork:
             It requires ``feedforward_uncertainty=True``, ``predict_precision=True``,
             ``update_input_layer=False``, ``coupling_moments="taylor"`` and volatile
             layers only, the observed layer included; any other setting raises a
-            ``ValueError``. It does not support layer stacks, and is available for
-            online learning (:meth:`fit`, :meth:`update`) only. Each sample costs three
-            QR decompositions and one singular value decomposition per hidden layer, of
-            matrices the size of the layer.
+            ``ValueError``. The sweeps scan the layers of a stack
+            (:meth:`add_layer_stack`), and every ``learning_kind`` and the batch
+            updates (:meth:`batch_update`) read the same error messages. With
+            ``learning_kind="synaptic_uncertainty"``, the precision of a weight
+            accumulates the evidence of the diagonal updates, which leaves out the
+            covariance. Each sample costs three QR decompositions and one singular value
+            decomposition per hidden layer, of matrices the size of the layer.
         coupling_moments :
             How the relaxed updates take the uncertainty of a value parent :math:`b`
             through a non-linear coupling function :math:`g`. With ``"taylor"``
