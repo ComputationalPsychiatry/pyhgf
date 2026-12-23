@@ -12,19 +12,22 @@ leaves on the layers.
 :func:`resolve_synaptic_uncertainty_settings` states the rule and validates its
 settings. :func:`synaptic_uncertainty_vectors` reads what one sample says about every
 weight matrix, and :func:`vectorised_synaptic_uncertainty_update` advances the belief of
-one weight matrix.
+one weight matrix. :func:`synaptic_uncertainty_precision_gradients` gives the gradient
+of the surprise of the observations through their predicted precision, which the
+``precision_gradient`` setting adds to the step of the means.
 """
 
 from __future__ import annotations
 
 import dataclasses
 import math
-from typing import NamedTuple, Optional
+from typing import Callable, NamedTuple, Optional
 
 import jax
 import jax.numpy as jnp
 
 from pyhgf.coupling import Coupling
+from pyhgf.math import leave_one_out_sum
 from pyhgf.typing.vectorised import LayerStack, VectorisedNetwork
 from pyhgf.updates.vectorised.elements import (
     _EPS,
@@ -44,6 +47,7 @@ SYNAPTIC_UNCERTAINTY_DEFAULTS: dict = {
     "prior_mean": 0.0,
     "learning_rate": 1.0,
     "precision_rate": 1.0,
+    "precision_gradient": False,
 }
 
 
@@ -60,6 +64,7 @@ class SynapticUncertaintySettings(NamedTuple):
     learning_rate: float
     precision_rate: float
     prior_precision: float
+    precision_gradient: bool
 
 
 def resolve_synaptic_uncertainty_settings(
@@ -85,22 +90,53 @@ def resolve_synaptic_uncertainty_settings(
     uncertain.
 
     **What one sample says.** The data below a hidden unit :math:`a` act on it as a
-    Gaussian message of precision :math:`\pi^y_a = \pi_a - \hat{\pi}_a`. With every
-    weight and every parent uncertain, the sample constrains the prediction of the
-    unit with the precision :math:`\hat{s}_a`, and the precision-weighted prediction
-    error is :math:`e_a`:
+    Gaussian message of precision :math:`\pi^y_a`, the evidence of the sample for the
+    unit. With every weight and every parent uncertain, the sample constrains the
+    prediction of the unit with the precision :math:`\hat{s}_a`, and the
+    precision-weighted prediction error is :math:`e_a`:
 
     .. math::
 
         \hat{s}_a = \Big(\frac{1}{\pi^y_a} + \frac{1}{\hat{\pi}_a}\Big)^{-1}
-            = \hat{\pi}_a\, (1 - r_a),
-        \qquad e_a = \hat{\pi}_a\, \delta_a,
-        \qquad r_a = \frac{\hat{\pi}_a}{\pi_a},
+            = \frac{\hat{\pi}_a\, \pi^y_a}{\hat{\pi}_a + \pi^y_a},
+        \qquad e_a = \frac{\hat{\pi}_a}{\hat{\pi}_a + \pi^y_a}\, \pi_a\, \delta_a,
 
-    with :math:`\delta_a = \mu_a - \hat{\mu}_a` the prediction error of the unit and
-    :math:`r_a` its precision ratio. :func:`synaptic_uncertainty_vectors` gives both
-    for a clamped layer. The posterior-step relaxation of the value-coupling edges
-    (see
+    with :math:`\delta_a = \mu_a - \hat{\mu}_a` the prediction error of the unit, so
+    that :math:`\pi_a \delta_a` is the precision-weighted message that moved its mean.
+
+    **The evidence.** :math:`\pi^y_a` is carried upward from the observed layer by a
+    pass of its own, which reads the layers and writes nothing. The parent :math:`b`
+    receives, from its children :math:`a`,
+
+    .. math::
+
+        \pi^y_b = A_b^2 \sum_a W_{ab}^2\, \pi^{\mathrm{eff}}_{a|b},
+        \qquad
+        \pi^{\mathrm{eff}}_{a|b} = \frac{\pi^y_a}{1 + \pi^y_a / \bar{\pi}_{a|b}},
+
+    with :math:`A_b` the slope of the linear function that replaces the coupling
+    function of the parent, and :math:`\bar{\pi}_{a|b}` the predicted precision of the
+    child given this parent alone (:func:`pyhgf.math.relaxed_edge_factors`). A clamped
+    continuous child is observed exactly and contributes
+    :math:`\pi^{\mathrm{eff}}_{a|b} = \bar{\pi}_{a|b}`. A clamped binary or
+    categorical child contributes its :math:`\hat{s}_a`, the curvature of its
+    likelihood attenuated by the variance of its logit
+    (:func:`synaptic_uncertainty_vectors`). This is the precision update of the
+    posterior-step relaxation
+    (:func:`~pyhgf.updates.vectorised.volatile.posterior.vectorised_posterior_update_precision_value_level`)
+    with :math:`\pi^y_a` carried from one layer to the next in place of the difference
+    :math:`\pi_a - \hat{\pi}_a` of the precisions that the update sweep leaves. Above
+    a continuous observed layer whose posterior precisions are not clipped, the two are
+    equal: :math:`\hat{s}_a = \hat{\pi}_a (1 - r_a)` and
+    :math:`e_a = \hat{\pi}_a \delta_a`, with :math:`r_a = \hat{\pi}_a / \pi_a` the
+    precision ratio. Above a categorical observed layer they differ: that layer enters
+    the update sweep with a precision of one per unit, where the curvature of its
+    likelihood is :math:`\hat{p}_a (1 - \hat{p}_a)`. The recursion also forms no
+    difference of two precisions, so :math:`\hat{s}_a` keeps its relative accuracy
+    where :math:`\pi^y_a` is below the rounding of :math:`\pi_a`.
+
+    **What one sample says about a weight.** The posterior-step relaxation of the
+    value-coupling edges (see
     :func:`~pyhgf.updates.vectorised.volatile.posterior.vectorised_posterior_update_precision_value_level`)
     conditions the child on one parent alone and integrates the others. For the weight
     :math:`W_{ab}`, the predicted variance of the child given this weight is its
@@ -153,9 +189,37 @@ def resolve_synaptic_uncertainty_settings(
     weights. The update of the precision is Eq. 10 of [1]_ written for the precision
     instead of the standard deviation, without the small-step expansion; the update of
     the mean is Eq. 11 of [1]_ with the updated precision in place of the precision
-    before the step. The gradient and the curvature, which [1]_ estimates as
-    expectations over sampled weights, are here the moments above: the uncertainty of
-    the weights enters them through the predicted precisions of the layers.
+    before the step. [1]_ takes the gradient and the curvature as expectations over
+    sampled weights, which are those of the expected cost. :math:`G_{ab}` and
+    :math:`H_{ab}` are read at the means of the weights instead: the uncertainty of the
+    weights enters them through the predicted precisions of the layers, which weight
+    the prediction errors. The expected cost also depends on the means of the weights
+    through the variance that the uncertain weights give the observations, and neither
+    :math:`G_{ab}` nor :math:`H_{ab}` holds that dependence.
+
+    **The gradient through the predicted precision.** An observed continuous unit
+    :math:`k` is predicted with the mean :math:`\hat{\mu}_k` and the marginal precision
+    :math:`\hat{s}_k`, and the surprise of its observation is
+    :math:`\tfrac12 (\hat{s}_k \delta_k^2 - \log \hat{s}_k)` up to a constant.
+    :math:`G_{ab}` follows this surprise through :math:`\hat{\mu}_k`. The predicted
+    precision depends on the means of the weights as well: on those of the weights of
+    the observed layer through the variance that its parents propagate, and on those of
+    the weights above through the predicted beliefs of the parents. With
+    ``precision_gradient``, the step of the mean reads :math:`G_{ab,t} - P_{ab,t}` in
+    place of :math:`G_{ab,t}`, with
+
+    .. math::
+
+        P_{ab} = \frac12 \sum_k \Big( \delta_k^2 - \frac{1}{\hat{s}_k} \Big)
+            \frac{\partial \hat{s}_k}{\partial \mu_{W_{ab}}}
+
+    the gradient of the surprise through the predicted precision, taken by automatic
+    differentiation of the prediction sweep
+    (:func:`synaptic_uncertainty_precision_gradients`). Where the squared prediction
+    error of an observed unit is below its predicted variance, the term moves the means
+    towards a more precise prediction, in which the observations depend less on the
+    weights and the parents whose beliefs are uncertain; above it, towards a less
+    precise one. It is available for online learning with a continuous observed layer.
 
     Without ``predict_precision`` the sweeps carry no variance for the weights, and
     every weight is updated as if the others were known (:math:`k_{ab} = 0`).
@@ -186,6 +250,10 @@ def resolve_synaptic_uncertainty_settings(
             included, positive and at most ``window``. It divides the time over which
             the precision reaches :math:`\pi_p + N \bar{H}` and leaves that value
             unchanged, as the learning rate of the standard deviation does in [1]_.
+        ``precision_gradient``
+            Whether the step of the mean also descends the surprise of the observations
+            through their predicted precision (:math:`P_{ab}` above). ``False`` by
+            default.
 
     Returns
     -------
@@ -246,6 +314,7 @@ def resolve_synaptic_uncertainty_settings(
         learning_rate=learning_rate,
         precision_rate=precision_rate,
         prior_precision=1.0 / prior_variance,
+        precision_gradient=bool(settings["precision_gradient"]),
     )
 
 
@@ -266,8 +335,10 @@ def synaptic_uncertainty_vectors(network: VectorisedNetwork) -> tuple:
     with the exact coupling moments, :math:`\mathbb{E}[g(x_b)]`. The other vectors
     depend on the child:
 
-    - a hidden child contributes :math:`\hat{s}_a = \hat{\pi}_a (1 - \hat{\pi}_a /
-      \pi_a)` and :math:`e_a = \hat{\pi}_a \delta_a`;
+    - a hidden child contributes :math:`\hat{s}_a = \hat{\pi}_a \pi^y_a /
+      (\hat{\pi}_a + \pi^y_a)` and :math:`e_a = \hat{\pi}_a \pi_a \delta_a /
+      (\hat{\pi}_a + \pi^y_a)`, with :math:`\pi^y_a` the evidence of the sample for
+      the unit;
     - a clamped continuous child is observed exactly, so :math:`\hat{s}_a` is the
       marginal predicted precision of the unit, :math:`(1 / \hat{\pi}_a + V_a)^{-1}`,
       and :math:`e_a = \hat{s}_a \delta_a`. A clamped layer keeps its expected
@@ -283,6 +354,14 @@ def synaptic_uncertainty_vectors(network: VectorisedNetwork) -> tuple:
       that :math:`\hat{s}_a = \hat{p}_a (1 - \hat{p}_a) / (1 + \hat{p}_a (1 -
       \hat{p}_a) V_a)` and :math:`e_a = \delta_a / (1 + \hat{p}_a (1 - \hat{p}_a)
       V_a)`. Without ``predict_precision``, :math:`V_a = 0`.
+
+    The evidence :math:`\pi^y` of every layer is formed on the way up, from that of
+    the layer below (the recursion of :func:`resolve_synaptic_uncertainty_settings`):
+    the precisions that the update sweep wrote are read for the gradient only
+    (:math:`\pi_a \delta_a`). A bottom layer that is not clamped starts the recursion
+    from :math:`\pi_a - \hat{\pi}_a`. With ``mean_field_updates``, the update sweep
+    sends canonical messages in place of the relaxed ones, and every hidden child
+    takes :math:`\pi^y_a = \pi_a - \hat{\pi}_a` from it.
 
     Non-finite entries are set to zero.
 
@@ -311,16 +390,27 @@ def synaptic_uncertainty_vectors(network: VectorisedNetwork) -> tuple:
         has_constant,
         child_kind,
         child_is_input_layer,
+        evidence,
     ):
+        # Returns the vectors of one weight matrix and the evidence of its parents.
         h, slope, residual = Coupling.from_callable(coupling_fn).linearise(
             parent_state.expected_mean,
             1.0 / parent_state.expected_precision,
             coupling_moments,
         )
         n_parents = h.shape[-1]
+        matrix = weights[:, :n_parents]
         # Variance that each parent propagates through its coupling function.
         propagated = slope**2 / parent_state.expected_precision
         error = child_state.mean - child_state.expected_mean
+        # Predicted variance of the child given one parent alone, per edge.
+        given_parent = (1.0 / child_state.conditional_expected_precision)[:, None]
+        if _integrates_other_parents(
+            child_kind, network.feedforward_uncertainty, network.predict_precision
+        ):
+            given_parent = given_parent + leave_one_out_sum(
+                matrix**2 * propagated[None, :]
+            )
         if child_kind in ("binary", "categorical"):
             curvature = child_state.expected_mean * (1.0 - child_state.expected_mean)
             logit_variance = jnp.zeros_like(error)
@@ -333,52 +423,64 @@ def synaptic_uncertainty_vectors(network: VectorisedNetwork) -> tuple:
                     logit_variance = logit_variance + variance[:, -1]
             attenuation = 1.0 / (1.0 + curvature * logit_variance)
             e, s = error * attenuation, curvature * attenuation
+            edge_precision = s[:, None]
         elif child_is_input_layer:
             predicted_variance = 1.0 / child_state.expected_precision
             if _integrates_other_parents(
                 child_kind, network.feedforward_uncertainty, network.predict_precision
             ):
                 predicted_variance = predicted_variance + jnp.matmul(
-                    weights[:, :n_parents] ** 2, propagated
+                    matrix**2, propagated
                 )
             s = 1.0 / predicted_variance
             e = s * error
+            edge_precision = 1.0 / given_parent
         else:
             expected = child_state.expected_precision
-            s = jnp.maximum(
-                expected * (1.0 - expected / jnp.maximum(child_state.precision, _EPS)),
-                0.0,
+            if network.mean_field_updates:
+                # The canonical messages of the update sweep carry their own evidence.
+                evidence = child_state.precision - expected
+            evidence = jnp.maximum(evidence, 0.0)
+            softening = expected / jnp.maximum(expected + evidence, _EPS)
+            s = evidence * softening
+            e = child_state.precision * error * softening
+            edge_precision = evidence[:, None] / (
+                1.0 + evidence[:, None] * given_parent
             )
-            e = expected * error
+        above = slope**2 * jnp.sum(matrix**2 * edge_precision, axis=0)
         if has_constant:
             h = jnp.append(h, 1.0)
-        return tuple(jnp.where(jnp.isfinite(a), a, 0.0) for a in (e, s, h))
+        return tuple(jnp.where(jnp.isfinite(a), a, 0.0) for a in (e, s, h)), jnp.where(
+            jnp.isfinite(above), above, 0.0
+        )
 
     elements = network.layers
     out: list = [None]
+    # Read only when the bottom layer is not clamped.
+    evidence = elements[0].state.precision - elements[0].state.expected_precision
     for i in range(1, len(elements)):
         parent = elements[i]
         child_state, child_kind, child_is_input_layer = _child_view(elements[i - 1])
         variance = _weights_variance(parent) if network.predict_precision else None
         if not isinstance(parent, LayerStack):
-            out.append(
-                vectors(
-                    parent.state,
-                    child_state,
-                    parent.weights_mean,
-                    variance,
-                    parent.coupling_fn,
-                    parent.add_constant_input,
-                    child_kind,
-                    child_is_input_layer,
-                )
+            matrix_vectors, evidence = vectors(
+                parent.state,
+                child_state,
+                parent.weights_mean,
+                variance,
+                parent.coupling_fn,
+                parent.add_constant_input,
+                child_kind,
+                child_is_input_layer,
+                evidence,
             )
+            out.append(matrix_vectors)
             continue
         # The child of slice 0 is the element below the stack, with its own kind;
-        # the child of slice k > 0 is slice k - 1, a hidden layer. Every slice reads
-        # its own states only, so the slices above the first are mapped together.
+        # the child of slice k > 0 is slice k - 1, a hidden layer, whose evidence
+        # the slice below it has just formed.
         first_state, _, first_weights = _stack_slice(parent, 0)
-        first = vectors(
+        first, evidence = vectors(
             first_state,
             child_state,
             first_weights,
@@ -387,9 +489,12 @@ def synaptic_uncertainty_vectors(network: VectorisedNetwork) -> tuple:
             parent.add_constant_input,
             child_kind,
             child_is_input_layer,
+            evidence,
         )
-        rest = jax.vmap(
-            lambda above, below, weights: vectors(
+
+        def slice_vectors(evidence, slice_data, parent=parent):
+            above, below, weights = slice_data
+            slice_out, evidence = vectors(
                 above,
                 below,
                 weights,
@@ -398,11 +503,18 @@ def synaptic_uncertainty_vectors(network: VectorisedNetwork) -> tuple:
                 parent.add_constant_input,
                 "volatile",
                 False,
+                evidence,
             )
-        )(
-            jax.tree_util.tree_map(lambda x: x[1:], parent.state),
-            jax.tree_util.tree_map(lambda x: x[:-1], parent.state),
-            parent.weights_mean[1:],
+            return evidence, slice_out
+
+        evidence, rest = jax.lax.scan(
+            slice_vectors,
+            evidence,
+            (
+                jax.tree_util.tree_map(lambda x: x[1:], parent.state),
+                jax.tree_util.tree_map(lambda x: x[:-1], parent.state),
+                parent.weights_mean[1:],
+            ),
         )
         out.append(
             tuple(
@@ -412,6 +524,79 @@ def synaptic_uncertainty_vectors(network: VectorisedNetwork) -> tuple:
     return tuple(out)
 
 
+def synaptic_uncertainty_precision_gradients(
+    network: VectorisedNetwork, predict: Callable
+) -> tuple:
+    r"""Gradient of the surprise of the observations through their predicted precision.
+
+    For every weight matrix, returns :math:`P_{ab} = \tfrac12 \sum_k (\delta_k^2 -
+    1 / \hat{s}_k)\, \partial \hat{s}_k / \partial \mu_{W_{ab}}`, with :math:`\delta_k`
+    the prediction error of the observed unit :math:`k` and :math:`\hat{s}_k` its
+    marginal predicted precision (see :func:`resolve_synaptic_uncertainty_settings`).
+    The prediction errors are held fixed: the gradient follows the predicted precision
+    only, by automatic differentiation of the prediction sweep. The marginal predicted
+    precision is the one :func:`synaptic_uncertainty_vectors` gives a clamped
+    continuous child.
+
+    Parameters
+    ----------
+    network :
+        The network after the update sweep on one sample.
+    predict :
+        A function of the tuple of the weight matrices of every element above the
+        observed layer, which returns the network after the prediction sweep of the
+        same sample with these weights.
+
+    Returns
+    -------
+    tuple
+        One gradient per element, shape of its ``weights_mean``, ``None`` for the
+        observed (bottom) layer. Non-finite entries are set to zero.
+
+    Raises
+    ------
+    NotImplementedError
+        If the observed layer is not continuous.
+    """
+    elements = network.layers
+    if elements[0].kind not in ("volatile", "continuous"):
+        raise NotImplementedError(
+            "precision_gradient needs a continuous observed layer, got "
+            f"{elements[0].kind!r}."
+        )
+    error = elements[0].state.mean - elements[0].state.expected_mean
+    coupling_moments = _volatile_coupling_moments(network)
+    integrates = _integrates_other_parents(
+        elements[0].kind, network.feedforward_uncertainty, network.predict_precision
+    )
+
+    def surprise(weights):
+        predicted = predict(weights).layers
+        variance = 1.0 / predicted[0].state.expected_precision
+        if integrates:
+            # The observed layer keeps its expected precision without the variance
+            # of its parents, as in synaptic_uncertainty_vectors.
+            above = predicted[1]
+            if isinstance(above, LayerStack):
+                parent, _, matrix = _stack_slice(above, 0)
+            else:
+                parent, matrix = above.state, above.weights_mean
+            _, slope, _ = Coupling.from_callable(above.coupling_fn).linearise(
+                parent.expected_mean,
+                1.0 / parent.expected_precision,
+                coupling_moments,
+            )
+            variance = variance + jnp.matmul(
+                matrix[:, : slope.shape[-1]] ** 2, slope**2 / parent.expected_precision
+            )
+        return 0.5 * jnp.sum(error**2 / variance + jnp.log(variance))
+
+    gradients = jax.grad(surprise)(tuple(elem.weights_mean for elem in elements[1:]))
+    return (None,) + tuple(
+        None if g is None else jnp.where(jnp.isfinite(g), g, 0.0) for g in gradients
+    )
+
+
 def vectorised_synaptic_uncertainty_update(
     weights: jnp.ndarray,
     precision_delta: jnp.ndarray,
@@ -419,6 +604,7 @@ def vectorised_synaptic_uncertainty_update(
     sample_weights: jnp.ndarray,
     settings: SynapticUncertaintySettings,
     leave_one_out: bool = True,
+    precision_gradient: Optional[jnp.ndarray] = None,
 ) -> tuple[jnp.ndarray, jnp.ndarray]:
     r"""One weight matrix's belief update: new mean, new accumulated precision.
 
@@ -446,6 +632,10 @@ def vectorised_synaptic_uncertainty_update(
         variance of the weights. With ``True`` (default), the variance that each
         weight explains is taken out of the predicted variance of its child
         (:math:`k_{ab}` above); with ``False``, :math:`k_{ab} = 0`.
+    precision_gradient :
+        The gradient of the surprise of the observations through their predicted
+        precision (:math:`P_{ab}` above), summed over the samples of the step, shape
+        of ``weights``. ``None`` leaves it out of the step of the mean.
 
     Returns
     -------
@@ -465,6 +655,8 @@ def vectorised_synaptic_uncertainty_update(
         gradient, curvature = gradient * scale, curvature * scale
     gradient = jnp.tensordot(sample_weights, gradient, axes=(0, 0))
     curvature = jnp.tensordot(sample_weights, curvature, axes=(0, 0))
+    if precision_gradient is not None:
+        gradient = gradient - precision_gradient
 
     new_delta = precision_delta + settings.precision_rate * (
         curvature - precision_delta / settings.window
@@ -481,6 +673,7 @@ def _apply_synaptic_uncertainty_updates(
     vectors: tuple,
     sample_weights: jnp.ndarray,
     settings: SynapticUncertaintySettings,
+    precision_gradients: Optional[tuple] = None,
 ) -> VectorisedNetwork:
     r"""Advance every weight belief one step, mean and precision together.
 
@@ -500,6 +693,10 @@ def _apply_synaptic_uncertainty_updates(
         The weight of every sample in the sums over the samples, shape ``(batch,)``.
     settings :
         The resolved settings of the rule.
+    precision_gradients :
+        One gradient per element, as
+        :func:`synaptic_uncertainty_precision_gradients` returns them, summed over
+        the samples of the step. ``None`` leaves them out.
 
     Returns
     -------
@@ -530,6 +727,9 @@ def _apply_synaptic_uncertainty_updates(
             sample_weights,
             settings,
             leave_one_out=network.predict_precision,
+            precision_gradient=(
+                None if precision_gradients is None else precision_gradients[i]
+            ),
         )
         if mask is not None:
             # The reversion towards the prior mean moves every weight whatever its

@@ -26,13 +26,19 @@ import jax.numpy as jnp
 import jax.scipy.linalg
 
 from pyhgf.coupling import Coupling
+from pyhgf.math import leave_one_out_sum
 from pyhgf.typing.vectorised import LayerStack, VectorisedNetwork
 from pyhgf.updates.vectorised.elements import (
     _EPS,
     _child_view,
     _integrates_other_parents,
     _map_stack_slices,
+    _stack_slice,
     _volatile_coupling_moments,
+)
+from pyhgf.updates.vectorised.learning.variational import (
+    factorised_posterior_precisions,
+    variational_gradient_vectors,
 )
 
 #: The learning kind of the Kalman weight belief (see :func:`resolve_kalman_settings`).
@@ -46,10 +52,14 @@ KALMAN_DEFAULTS: dict = {
     "iterations": 2,
     "curvature": "fisher",
     "trust_region": 1e-3,
+    "beliefs": "predicted",
 }
 
 #: The accepted values of the ``curvature`` setting.
 KALMAN_CURVATURES: tuple = ("fisher", "bound")
+
+#: The accepted values of the ``beliefs`` setting.
+KALMAN_BELIEFS: tuple = ("predicted", "posterior")
 
 
 class KalmanSettings(NamedTuple):
@@ -64,6 +74,7 @@ class KalmanSettings(NamedTuple):
     iterations: int
     curvature: str
     trust_region: Optional[float]
+    beliefs: str
 
 
 def resolve_kalman_settings(learning_kwargs: Optional[dict] = None) -> KalmanSettings:
@@ -77,21 +88,58 @@ def resolve_kalman_settings(learning_kwargs: Optional[dict] = None) -> KalmanSet
     :math:`b` and the constant input) its precision.
 
     **What one sample says.** The data below a hidden unit :math:`a` act on it as a
-    Gaussian message of precision :math:`\pi^y_a = \pi_a - \hat{\pi}_a`. The weights
-    predict the unit from the parents, which are not observed when the prediction is
-    made, so the variance between the prediction and the message is the marginal
-    predicted variance :math:`1 / \hat{\pi}_a` of the unit, and the sample constrains
-    the prediction with the precision
+    Gaussian message of precision :math:`\pi^y_a`, the evidence of the sample for the
+    unit. The weights predict the unit from the parents, which are not observed when
+    the prediction is made, so the variance between the prediction and the message is
+    the marginal predicted variance :math:`1 / \hat{\pi}_a` of the unit, and the
+    sample constrains the prediction with the precision
 
     .. math::
 
         \hat{s}_a = \Big(\frac{1}{\pi^y_a} + \frac{1}{\hat{\pi}_a}\Big)^{-1}
-            = \hat{\pi}_a\, (1 - r_a),
-        \qquad r_a = \frac{\hat{\pi}_a}{\pi_a},
+            = \frac{\hat{\pi}_a\, \pi^y_a}{\hat{\pi}_a + \pi^y_a}.
 
-    with :math:`r_a` the precision ratio of the unit. The distance from the
-    prediction to the message, weighted by this precision, is the precision-weighted
-    prediction error :math:`e_a = \hat{\pi}_a \delta_a`. With :math:`\hat{h}` the
+    The distance from the prediction to the message, weighted by this precision, is
+    the precision-weighted prediction error
+    :math:`e_a = \hat{\pi}_a \pi_a \delta_a / (\hat{\pi}_a + \pi^y_a)`, with
+    :math:`\pi_a \delta_a` the precision-weighted message that moved the mean of the
+    unit.
+
+    **The evidence.** :math:`\pi^y_a` is carried upward from the observed layer by a
+    pass of its own, which reads the layers and writes nothing. The parent :math:`b`
+    receives, from its children :math:`a`,
+
+    .. math::
+
+        \pi^y_b = A_b^2 \sum_a W_{ab}^2\, \pi^{\mathrm{eff}}_{a|b},
+        \qquad
+        \pi^{\mathrm{eff}}_{a|b} = \frac{\pi^y_a}{1 + \pi^y_a / \bar{\pi}_{a|b}},
+
+    with :math:`A_b` the slope of the linear function that replaces the coupling
+    function of the parent, and :math:`\bar{\pi}_{a|b}` the predicted precision of the
+    child given this parent alone (:func:`pyhgf.math.relaxed_edge_factors`). A clamped
+    continuous child is observed exactly and contributes
+    :math:`\pi^{\mathrm{eff}}_{a|b} = \bar{\pi}_{a|b}`. A clamped categorical or
+    binary layer contributes the curvature of its likelihood through the weights of
+    the parent, :math:`\pi^y_b = A_b^2\, \mathbf{w}_b^\top C\, \mathbf{w}_b`, with
+    :math:`\mathbf{w}_b` the weights from the parent to the units of the layer and
+    :math:`C` the curvature that the ``curvature`` setting gives (below). This is the
+    precision update of the posterior-step relaxation
+    (:func:`~pyhgf.updates.vectorised.volatile.posterior.vectorised_posterior_update_precision_value_level`)
+    with :math:`\pi^y_a` carried from one layer to the next in place of the difference
+    :math:`\pi_a - \hat{\pi}_a` of the precisions that the update sweep leaves. Above
+    a continuous observed layer whose posterior precisions are not clipped, the two are
+    equal: :math:`\hat{s}_a = \hat{\pi}_a (1 - r_a)` and
+    :math:`e_a = \hat{\pi}_a \delta_a`, with :math:`r_a = \hat{\pi}_a / \pi_a` the
+    precision ratio. Above a categorical observed layer they differ: that layer enters
+    the update sweep with a precision of one per unit. The recursion also forms no
+    difference of two precisions, so :math:`\hat{s}_a` keeps its relative accuracy
+    where :math:`\pi^y_a` is below the rounding of :math:`\pi_a`. With
+    ``mean_field_updates``, the update sweep sends canonical messages in place of the
+    relaxed ones, and every hidden unit takes :math:`\pi^y_a = \pi_a - \hat{\pi}_a`
+    from it.
+
+    **The energy of a sample.** With :math:`\hat{h}` the
     coupled activations of the parents that the prediction read (their expected
     value under the predicted beliefs of the parents, and one for the constant
     input), one sample has the energy
@@ -160,10 +208,24 @@ def resolve_kalman_settings(learning_kwargs: Optional[dict] = None) -> KalmanSet
             + c\, \Omega'^{-1} \Big( \sum_t e_t\, \hat{h}_t^\top \Big) \Gamma'^{-1},
 
     the Kalman update of the weights, which is the exact posterior mean when the
-    precision of the batch is a Kronecker product. The input factor contains the
-    activations of the batch, so the prediction of a sample moves by less than the
-    distance to its message. This is the online natural gradient written as a Kalman
-    filter [2]_, with the precisions of the layers as the weights of the samples.
+    updated precision (the sum above) is a Kronecker product. In a step of one
+    sample with a diagonal :math:`A_t`, the prediction of unit :math:`a` moves by
+    the share
+
+    .. math::
+
+        \frac{\hat{s}_a\, \hat{h}^\top \Gamma'^{-1} \hat{h}}{\Omega'_{aa}}
+
+    of the distance to its message. The mean of this share over the units of the
+    layer is :math:`n_b\, \varepsilon_t \beta_t`, which is at most one at the fixed
+    point of the two equations above, since :math:`\Gamma'` contains
+    :math:`\varepsilon_t\, \hat{h} \hat{h}^\top`; the bound is not guaranteed after
+    a finite number of iterations. The share of a single unit can exceed one, when
+    its :math:`\hat{s}_a / \Omega'_{aa}` is far above the mean
+    :math:`\varepsilon_t` of its layer: the step then moves the prediction of that
+    unit past its message, where the exact posterior mean does not. This is the
+    online natural gradient written as a Kalman filter [2]_, with the precisions of
+    the layers as the weights of the samples.
 
     **The trust region.** The update is exact for a likelihood that is quadratic in
     the weights. Where it is not (a categorical layer, a hidden layer whose two weight
@@ -182,8 +244,14 @@ def resolve_kalman_settings(learning_kwargs: Optional[dict] = None) -> KalmanSet
 
     with :math:`\Delta W` the unscaled step, :math:`\omega_t` the weights of the
     samples and :math:`s` a scale for the current step (1 unless a pipeline sets it).
-    To second order, :math:`q` is twice the Kullback-Leibler divergence between the
-    predictive distributions of a layer before and after the step, per sample. With
+    For a continuous layer, with the precisions :math:`\hat{s}_a` held at their
+    values before the step, :math:`q` is twice the Kullback-Leibler divergence
+    between the Gaussian predictions of the messages of the layer before and after
+    the step, averaged over the samples and summed over the layers. The change of
+    the predicted precisions with the weights, which ``feedforward_uncertainty``
+    brings, is not counted. For a clamped categorical or binary layer under
+    ``curvature="fisher"``, :math:`q` is twice the divergence between the predicted
+    probabilities before and after the step, to second order in the step. With
     ``trust_region=None``, :math:`c = 1`.
 
     **The curvature of a clamped categorical or binary layer.** With
@@ -195,6 +263,56 @@ def resolve_kalman_settings(learning_kwargs: Optional[dict] = None) -> KalmanSet
     K)` for :math:`K` categories and :math:`1/4` for a binary unit, so the quadratic
     is a lower bound of the log-likelihood for a step of any length (see
     :func:`kalman_increment_vectors`).
+
+    **The posterior beliefs.** With ``beliefs="posterior"``, a sample is read after
+    the update sweep has moved the parents, as the variational gradient reads it
+    (:func:`~pyhgf.updates.vectorised.learning.variational.vectorised_variational_gradient`).
+    The parents then carry their posterior beliefs, a mean and a variance per unit
+    under a belief that factorises over the units of the layer
+    (:func:`~pyhgf.updates.vectorised.learning.variational.factorised_posterior_precisions`),
+    and given them the prediction of unit :math:`a` is constrained with the relaxed
+    effective precision :math:`s_a = \bar{\pi}_a \pi^y_a / (\bar{\pi}_a + \pi^y_a)`
+    (:func:`~pyhgf.updates.vectorised.learning.variational.relaxed_effective_precision`),
+    which holds the conditional predicted precision :math:`\bar{\pi}_a` where
+    :math:`\hat{s}_a` holds the marginal one. With :math:`\bar{g}` the coupled
+    activations of the parents under their posterior beliefs, one for the constant
+    input, and :math:`v` their variances, zero for the constant input, the expected
+    energy of one sample is
+
+    .. math::
+
+        I(W) = \tfrac12 \sum_a s_a \Big( \big(z_a - \mathbf{w}_a^\top \bar{g}\big)^2
+            + \sum_b W_{ab}^2\, v_b \Big),
+
+    .. math::
+
+        -\frac{\partial I}{\partial \mathbf{w}_a}
+            = u_a\, \bar{g} - s_a\, \mathbf{w}_a \odot v,
+        \qquad
+        \frac{\partial^2 I}{\partial \mathbf{w}_a\, \partial \mathbf{w}_a^\top}
+            = s_a \big( \bar{g} \bar{g}^\top + \operatorname{diag}(v) \big),
+
+    with :math:`u_a = s_a (z_a - \mathbf{w}_a^\top \bar{g})` the weighted noise of the
+    unit. The first derivative is the ascent direction of the variational gradient;
+    the energy is quadratic in each row of the weights, so the second is its exact
+    curvature given the beliefs of the units. The factors, the step and the trust
+    region are those above with :math:`e_t\, \hat{h}_t^\top` replaced by the first
+    derivative, :math:`A_t = \operatorname{diag}(s_t)` and
+    :math:`\hat{h}_t \hat{h}_t^\top` replaced by
+    :math:`C_t = \bar{g}_t \bar{g}_t^\top + \operatorname{diag}(v_t)`, so that
+    :math:`\beta_t = \operatorname{tr}(\Gamma'^{-1} C_t) / n_b` and
+    :math:`q = \sum \omega_t \sum_a s_{a,t}\, \Delta\mathbf{w}_a^\top C_t\,
+    \Delta\mathbf{w}_a`. The step is the update of the weight belief given the
+    beliefs of the units, the weight step of variational Bayes. It counts the
+    hidden units as if their posterior beliefs had been observed, so it adds more
+    precision per sample than ``beliefs="predicted"``, which holds the variance of
+    the prediction at the current weights and adds less than the Fisher information
+    of the observations. The two settings coincide for a weight matrix whose parents
+    are known and whose children are observed. With one precision shared by every
+    unit, parents without a variance and no prior, the posterior beliefs give the
+    natural gradient step of predictive coding with lateral circuits (Eqs. 5 to 9 of
+    [4]_), at a step size of one over the memory. The children are taken to be
+    Gaussian: a clamped categorical or binary layer is refused.
 
     Parameters
     ----------
@@ -224,6 +342,10 @@ def resolve_kalman_settings(learning_kwargs: Optional[dict] = None) -> KalmanSet
             step, positive (default :math:`10^{-3}`), or ``None`` for no bound. With
             a prior precision below the precision of the samples, a step without a
             bound can diverge at a categorical layer under ``curvature="fisher"``.
+        ``beliefs``
+            The beliefs of the units that a sample is read at: ``"predicted"``
+            (default), those of the prediction sweep, or ``"posterior"``, those that
+            the update sweep leaves.
 
     Returns
     -------
@@ -234,8 +356,9 @@ def resolve_kalman_settings(learning_kwargs: Optional[dict] = None) -> KalmanSet
     ------
     ValueError
         If a key is unrecognised, ``memory`` is below 1, ``prior_precision`` or
-        ``trust_region`` is not positive, ``iterations`` is below 1, or ``curvature``
-        is not one of :data:`KALMAN_CURVATURES`.
+        ``trust_region`` is not positive, ``iterations`` is below 1, ``curvature``
+        is not one of :data:`KALMAN_CURVATURES`, or ``beliefs`` is not one of
+        :data:`KALMAN_BELIEFS`.
 
     References
     ----------
@@ -248,6 +371,9 @@ def resolve_kalman_settings(learning_kwargs: Optional[dict] = None) -> KalmanSet
     .. [3] Böhning, D. (1992). Multinomial logistic regression algorithm. Annals of
        the Institute of Statistical Mathematics, 44(1), 197 to 200.
        doi:10.1007/BF00048682
+    .. [4] Beumer, L., de Haan, S., Pokel, N., Vilimelis Aceituno, P., & Grewe, B. F.
+       (2026). Natural gradient learning in predictive coding through lateral
+       circuits. arXiv:2611.16666
     """
     settings = dict(KALMAN_DEFAULTS)
     given = dict(learning_kwargs or {})
@@ -283,25 +409,30 @@ def resolve_kalman_settings(learning_kwargs: Optional[dict] = None) -> KalmanSet
             raise ValueError(
                 f"trust_region must be positive and finite, got {trust_region}."
             )
+    beliefs = str(settings["beliefs"])
+    if beliefs not in KALMAN_BELIEFS:
+        raise ValueError(f"beliefs must be one of {KALMAN_BELIEFS}, got {beliefs!r}.")
     return KalmanSettings(
         memory=memory,
         prior_precision=prior_precision,
         iterations=iterations,
         curvature=curvature,
         trust_region=trust_region,
+        beliefs=beliefs,
     )
 
 
 def kalman_increment_vectors(
-    network: VectorisedNetwork, curvature: str = "fisher"
+    network: VectorisedNetwork, curvature: str = "fisher", beliefs: str = "predicted"
 ) -> tuple:
     r"""Return what one sample says about every weight matrix, as vectors.
 
     Must run after the update sweep. For the weights of element :math:`i`, predicting
     child :math:`a` (element :math:`i - 1`) from parent :math:`b` (element :math:`i`),
-    returns ``(e, d, p, h)``: the sample adds :math:`e\, h^\top` to the gradient of
-    the weights and :math:`(\operatorname{diag}(d) - p p^\top) \otimes h h^\top` to
-    their precision (see :func:`resolve_kalman_settings`).
+    returns ``(e, d, p, h)`` with ``beliefs="predicted"``: the sample adds
+    :math:`e\, h^\top` to the gradient of the weights and
+    :math:`(\operatorname{diag}(d) - p p^\top) \otimes h h^\top` to their precision
+    (see :func:`resolve_kalman_settings`).
 
     :math:`h = \hat{h}` holds the coupled activations of the parents that the
     prediction of the child read, and one for the constant input: with :math:`g`
@@ -310,8 +441,10 @@ def kalman_increment_vectors(
     or, with the exact coupling moments, :math:`\mathbb{E}[g(x_b)]`. The other
     vectors depend on the child:
 
-    - a hidden child contributes :math:`d = \hat{\pi}_a (1 - \hat{\pi}_a / \pi_a)`
-      and :math:`e = \hat{\pi}_a \delta_a`, and ``p`` is ``None``;
+    - a hidden child contributes :math:`d = \hat{\pi}_a \pi^y_a / (\hat{\pi}_a +
+      \pi^y_a)` and :math:`e = \hat{\pi}_a \pi_a \delta_a / (\hat{\pi}_a + \pi^y_a)`,
+      with :math:`\pi^y_a` the evidence of the sample for the unit, and ``p`` is
+      ``None``;
     - a clamped continuous child is observed exactly, so :math:`d` is the marginal
       predicted precision of the unit, :math:`(1 / \hat{\pi}_a + V_a)^{-1}`, and
       :math:`e = d\, \delta_a`. A clamped layer keeps its expected precision
@@ -333,7 +466,30 @@ def kalman_increment_vectors(
       :math:`d = \hat{p}(1 - \hat{p})`, or its largest value :math:`d = 1/4` with
       ``curvature="bound"``, and ``p`` is ``None``.
 
+    The evidence :math:`\pi^y` of every layer is formed on the way up, from that of
+    the layer below (the recursion of :func:`resolve_kalman_settings`): the precisions
+    that the update sweep wrote are read for the gradient only
+    (:math:`\pi_a \delta_a`). The layer above a clamped categorical or binary layer
+    receives :math:`\pi^y_b = A_b^2 \big( \sum_a W_{ab}^2 d_a - (\sum_a W_{ab}
+    p_a)^2 \big)`, with :math:`d` and :math:`p` the vectors of that layer and
+    :math:`p = 0` for a binary one. A bottom layer that is not clamped starts the
+    recursion from :math:`\pi_a - \hat{\pi}_a`. With ``mean_field_updates``, every
+    hidden child takes :math:`\pi^y_a = \pi_a - \hat{\pi}_a` from the update sweep.
+
     Non-finite entries are set to zero.
+
+    With ``beliefs="posterior"``, this returns ``(e, d, p, h, v)``, the vectors of
+    the variational gradient
+    (:func:`~pyhgf.updates.vectorised.learning.variational.variational_gradient_vectors`),
+    read at the posterior beliefs of the parents under a belief that factorises over
+    the units of their layer: :math:`e = u`, the weighted noise of the child,
+    :math:`d = s`, its relaxed effective precision, :math:`h = \bar{g}`, the coupled
+    activations of the parents, and :math:`v`, their variances. ``p`` is ``None``.
+    The sample adds :math:`e\, h^\top - W \odot (d\, v^\top)` to the gradient of the
+    weights and :math:`\operatorname{diag}(d) \otimes (h h^\top +
+    \operatorname{diag}(v))` to their precision. The evidence of a hidden child is
+    the difference :math:`\pi_a - \hat{\pi}_a` of the precisions that the update
+    sweep leaves, and ``curvature`` is not read.
 
     A ``LayerStack`` holds one weight matrix per slice, and its vectors have a
     leading axis over the slices. The child of slice 0 is the element below the
@@ -348,13 +504,22 @@ def kalman_increment_vectors(
     curvature :
         ``"fisher"`` (default) or ``"bound"``: the curvature of a clamped categorical
         or binary child.
+    beliefs :
+        ``"predicted"`` (default) or ``"posterior"``: the beliefs of the units that
+        the sample is read at.
 
     Returns
     -------
     tuple
-        One ``(e, d, p, h)`` per element, ``None`` for the bottom element; those of
-        a ``LayerStack`` have shape ``(n_slices, n_nodes)``. Stacked over a batch,
-        they are the ``vectors`` of :func:`vectorised_kalman_update`.
+        One ``(e, d, p, h)`` per element, or ``(e, d, p, h, v)`` with
+        ``beliefs="posterior"``, and ``None`` for the bottom element; those of a
+        ``LayerStack`` have shape ``(n_slices, n_nodes)``. Stacked over a batch, they
+        are the ``vectors`` of :func:`vectorised_kalman_update`.
+
+    Raises
+    ------
+    NotImplementedError
+        If ``beliefs="posterior"`` and a child layer is categorical or binary.
 
     References
     ----------
@@ -364,20 +529,79 @@ def kalman_increment_vectors(
     """
     elements = network.layers
     coupling_moments = _volatile_coupling_moments(network)
+    if beliefs == "posterior":
+        precisions = factorised_posterior_precisions(network)
+        posterior: list = [None]
+        for i in range(1, len(elements)):
+            parent = elements[i]
+            if elements[i - 1].kind in ("categorical", "binary"):
+                raise NotImplementedError(
+                    "learning_kind='kalman' with beliefs='posterior' takes the "
+                    f"children to be Gaussian, and layers[{i - 1}] is "
+                    f"{elements[i - 1].kind}. Use beliefs='predicted'."
+                )
+
+            def posterior_vectors(
+                parent_state,
+                weights,
+                child_state,
+                _,
+                child_is_input_layer,
+                precision,
+                parent=parent,
+            ):
+                u, g, s, v = variational_gradient_vectors(
+                    parent_state=parent_state,
+                    child_state=child_state,
+                    weights=weights,
+                    coupling_fn=parent.coupling_fn,
+                    parent_has_constant=parent.add_constant_input,
+                    child_is_input_layer=child_is_input_layer,
+                    mean_field_updates=network.mean_field_updates,
+                    parent_precision=precision,
+                    coupling_moments=coupling_moments,
+                )
+                return u, s, None, g, v
+
+            if isinstance(parent, LayerStack):
+                posterior.append(
+                    _map_stack_slices(
+                        parent, elements[i - 1], posterior_vectors, precisions[i]
+                    )
+                )
+            else:
+                posterior.append(
+                    posterior_vectors(
+                        parent.state,
+                        parent.weights_mean,
+                        *_child_view(elements[i - 1]),
+                        precisions[i],
+                    )
+                )
+        return tuple(posterior)
 
     def finite(a):
         return None if a is None else jnp.where(jnp.isfinite(a), a, 0.0)
 
     def matrix_vectors(
-        parent, parent_state, weights, child_state, child_kind, child_is_input_layer
+        parent,
+        parent_state,
+        weights,
+        child_state,
+        child_kind,
+        child_is_input_layer,
+        evidence,
     ):
-        # The vectors of one weight matrix: ``parent_state`` and ``weights`` are those
-        # of one layer, the element ``parent`` gives what its layers share.
+        # The vectors of one weight matrix and the evidence of its parents:
+        # ``parent_state`` and ``weights`` are those of one layer, the element
+        # ``parent`` gives what its layers share, and ``evidence`` is that of the
+        # child, read when the child is hidden.
         h, slope, _ = Coupling.from_callable(parent.coupling_fn).linearise(
             parent_state.expected_mean,
             1.0 / parent_state.expected_precision,
             coupling_moments,
         )
+        matrix = weights[:, : parent_state.mean.shape[-1]]
         error = child_state.mean - child_state.expected_mean
         p = None
         if child_kind == "categorical":
@@ -390,63 +614,110 @@ def kalman_increment_vectors(
                 )
             else:
                 d = p = child_state.expected_mean
+            # diag(d) - p p^T through the weights of each parent.
+            above = jnp.matmul(d, matrix**2) - jnp.matmul(p, matrix) ** 2
         elif child_kind == "binary":
             e = error
             if curvature == "bound":
                 d = jnp.full_like(child_state.expected_mean, 0.25)
             else:
                 d = child_state.expected_mean * (1.0 - child_state.expected_mean)
-        elif child_is_input_layer:
-            variance = 1.0 / child_state.expected_precision
-            if not network.mean_field_updates and _integrates_other_parents(
-                child_kind, network.feedforward_uncertainty, network.predict_precision
-            ):
-                n_parents = parent_state.mean.shape[-1]
-                variance = variance + jnp.matmul(
-                    weights[:, :n_parents] ** 2,
-                    slope**2 / parent_state.expected_precision,
-                )
-            d = 1.0 / variance
-            e = d * error
+            above = jnp.matmul(d, matrix**2)
         else:
-            expected = child_state.expected_precision
-            d = jnp.maximum(
-                expected * (1.0 - expected / jnp.maximum(child_state.precision, _EPS)),
-                0.0,
+            integrates = not network.mean_field_updates and _integrates_other_parents(
+                child_kind, network.feedforward_uncertainty, network.predict_precision
             )
-            e = expected * error
+            # Variance that each parent propagates through its coupling function.
+            propagated = slope**2 / parent_state.expected_precision
+            # Predicted variance of the child given one parent alone, per edge.
+            given_parent = (1.0 / child_state.conditional_expected_precision)[:, None]
+            if integrates:
+                given_parent = given_parent + leave_one_out_sum(
+                    matrix**2 * propagated[None, :]
+                )
+            if child_is_input_layer:
+                variance = 1.0 / child_state.expected_precision
+                if integrates:
+                    variance = variance + jnp.matmul(matrix**2, propagated)
+                d = 1.0 / variance
+                e = d * error
+                edge_precision = 1.0 / given_parent
+            else:
+                expected = child_state.expected_precision
+                if network.mean_field_updates:
+                    # The canonical messages of the update sweep carry their own
+                    # evidence.
+                    evidence = child_state.precision - expected
+                evidence = jnp.maximum(evidence, 0.0)
+                softening = expected / jnp.maximum(expected + evidence, _EPS)
+                d = evidence * softening
+                e = child_state.precision * error * softening
+                edge_precision = evidence[:, None] / (
+                    1.0 + evidence[:, None] * given_parent
+                )
+            above = jnp.sum(matrix**2 * edge_precision, axis=0)
         if parent.add_constant_input:
             h = jnp.append(h, 1.0)
-        return finite(e), finite(d), finite(p), finite(h)
+        return (finite(e), finite(d), finite(p), finite(h)), finite(slope**2 * above)
 
     vectors: list = [None]
+    # Read only when the bottom layer is not clamped.
+    evidence = elements[0].state.precision - elements[0].state.expected_precision
     for i in range(1, len(elements)):
         parent = elements[i]
         child_state, child_kind, child_is_input_layer = _child_view(elements[i - 1])
         if not isinstance(parent, LayerStack):
-            vectors.append(
-                matrix_vectors(
-                    parent,
-                    parent.state,
-                    parent.weights_mean,
-                    child_state,
-                    child_kind,
-                    child_is_input_layer,
-                )
+            layer_vectors, evidence = matrix_vectors(
+                parent,
+                parent.state,
+                parent.weights_mean,
+                child_state,
+                child_kind,
+                child_is_input_layer,
+                evidence,
             )
+            vectors.append(layer_vectors)
             continue
-        # A hidden child has a diagonal output term. Below a categorical element the
-        # output term of slice 0 is a full matrix, so the other slices carry a zero
-        # vector p in place of none.
+        # The child of slice 0 is the element below the stack, with its own kind;
+        # the child of slice k > 0 is slice k - 1, a hidden layer, whose evidence the
+        # slice below it has just formed. A hidden child has a diagonal output term.
+        # Below a categorical element the output term of slice 0 is a full matrix, so
+        # the other slices carry a zero vector p in place of none.
         full_output = child_kind == "categorical"
+        first_state, _, first_weights = _stack_slice(parent, 0)
+        first, evidence = matrix_vectors(
+            parent,
+            first_state,
+            first_weights,
+            child_state,
+            child_kind,
+            child_is_input_layer,
+            evidence,
+        )
 
-        def slice_vectors(*slice_view, parent=parent, full_output=full_output):
-            e, d, p, h = matrix_vectors(parent, *slice_view)
-            if full_output and p is None:
+        def slice_vectors(evidence, slice_view, parent=parent, full_output=full_output):
+            state, weights, below = slice_view
+            (e, d, p, h), evidence = matrix_vectors(
+                parent, state, weights, below, parent.kind, False, evidence
+            )
+            if full_output:
                 p = jnp.zeros_like(d)
-            return e, d, p, h
+            return evidence, (e, d, p, h)
 
-        vectors.append(_map_stack_slices(parent, elements[i - 1], slice_vectors))
+        evidence, rest = jax.lax.scan(
+            slice_vectors,
+            evidence,
+            (
+                jax.tree_util.tree_map(lambda x: x[1:], parent.state),
+                parent.weights_mean[1:],
+                jax.tree_util.tree_map(lambda x: x[:-1], parent.state),
+            ),
+        )
+        vectors.append(
+            jax.tree_util.tree_map(
+                lambda f, r: jnp.concatenate([f[None, ...], r], axis=0), first, rest
+            )
+        )
     return tuple(vectors)
 
 
@@ -461,6 +732,7 @@ def kalman_projection(
     weight_reuse: float = 1.0,
     prior_precision=0.0,
     forgetting=0.0,
+    v: Optional[jnp.ndarray] = None,
 ) -> tuple[jnp.ndarray, jnp.ndarray]:
     r"""Update the two factors of a Kronecker-factored precision with a batch.
 
@@ -509,9 +781,16 @@ def kalman_projection(
     coefficient is positive, so both factors stay positive definite. The prior enters
     both factors, so a direction of the output factor that no sample informs keeps a
     precision of the order of the prior instead of decaying with :math:`\alpha`.
-    Without forgetting, and when :math:`A_t` is the same for every sample, one
-    iteration is exact and :math:`\Omega' \otimes \Gamma'` is the precision of the
-    sum.
+    When the sum is itself a Kronecker product, one iteration is exact and
+    :math:`\Omega' \otimes \Gamma'` is the sum. Without forgetting, this is the case
+    when every :math:`A_t` is proportional to :math:`\Omega`. With forgetting, it is
+    the case when in addition :math:`\Omega` is a multiple of the identity.
+
+    With the variances ``v`` of the inputs, the input term of sample :math:`t` is
+    :math:`C_t = h_t h_t^\top + \operatorname{diag}(v_t)` in place of
+    :math:`h_t h_t^\top`: the second moment of inputs that are known with the
+    variances :math:`v_t`. The two equations keep their form, with :math:`C_t` in
+    :math:`\Gamma'` and :math:`\beta_t = \operatorname{tr}(\Gamma'^{-1} C_t) / n_b`.
 
     Parameters
     ----------
@@ -541,6 +820,9 @@ def kalman_projection(
     forgetting :
         The fraction :math:`\phi` of the belief that returns to the prior, between 0
         (default, none) and 1.
+    v :
+        The variances :math:`v_t` of the inputs, shape ``(batch, n_in)``, or ``None``
+        (default) for inputs that are known exactly.
 
     Returns
     -------
@@ -571,14 +853,17 @@ def kalman_projection(
             + prior_term * output_trace * identity
             + jnp.matmul((h * gram_weights[:, None]).T, h)
         )
+        if v is not None:
+            updated_input = updated_input + jnp.diag(jnp.matmul(gram_weights, v))
         # Size of each sample's activations under the updated input factor.
         factorisation = jax.scipy.linalg.cho_factor(updated_input)
+        inverse = jax.scipy.linalg.cho_solve(factorisation, identity)
         leverage = (
             jnp.sum(h * jax.scipy.linalg.cho_solve(factorisation, h.T).T, axis=1) / n_in
         )
-        input_trace = (
-            jnp.trace(jax.scipy.linalg.cho_solve(factorisation, identity)) / n_in
-        )
+        if v is not None:
+            leverage = leverage + jnp.matmul(v, jnp.diagonal(inverse)) / n_in
+        input_trace = jnp.trace(inverse) / n_in
         shrink = (
             1.0
             - prior_term * output_trace * input_trace
@@ -634,6 +919,12 @@ def vectorised_kalman_update(
     matrix of the network. A step with no observation leaves the weights and the
     factors unchanged. The rule needs no optimiser.
 
+    Vectors that carry the variances :math:`v_t` of the inputs
+    (``beliefs="posterior"``) add :math:`-n\, k\, \mu_W \odot \sum_t \omega_t\,
+    d_t v_t^\top` to :math:`G`, summed over the samples that count as observations,
+    and :math:`\sum_a d_{a,t} \sum_b \Delta W_{ab}^2\, v_{b,t}` to the squared
+    change of the predictions of sample :math:`t` that the trust region bounds.
+
     Every slice of a ``LayerStack`` holds the belief of its own weight matrix, with
     the factors and the prior precision stacked along a leading axis. Each slice is
     advanced as a layer is, and the sum of the trust region runs over the slices.
@@ -645,7 +936,8 @@ def vectorised_kalman_update(
     settings :
         The resolved settings of the rule.
     vectors :
-        One ``(e, d, p, h)`` per element, as :func:`kalman_increment_vectors` returns
+        One ``(e, d, p, h)`` or ``(e, d, p, h, v)`` per element, as
+        :func:`kalman_increment_vectors` returns
         them, each with a leading batch axis: shape ``(batch, n_nodes)`` for a
         ``Layer`` and ``(batch, n_slices, n_nodes)`` for a ``LayerStack``. A single
         sample is a batch of one.
@@ -680,7 +972,7 @@ def vectorised_kalman_update(
     has_data = (count > 0).astype(evidence_weights.dtype)
     mean_weights = evidence_weights / jnp.maximum(count, 1.0)
 
-    def advance(output_factor, input_factor, prior_precision, e, d, p, h):
+    def advance(output_factor, input_factor, prior_precision, mean, e, d, p, h, v=None):
         # One weight matrix: its updated factors, its unscaled step and the squared
         # change of the predictions of its child. A step without an observation
         # forgets nothing.
@@ -695,10 +987,18 @@ def vectorised_kalman_update(
             weight_reuse,
             prior_precision=prior_precision,
             forgetting=has_data / settings.memory,
+            v=v,
         )
         gradient = (
             count * weight_reuse * jnp.matmul((e * gradient_weights[:, None]).T, h)
         )
+        if v is not None:
+            # The variances of the inputs shrink the weights, for the samples that
+            # count as observations.
+            observed = gradient_weights * (evidence_weights > 0)
+            gradient = gradient - count * weight_reuse * mean * jnp.matmul(
+                (d * observed[:, None]).T, v
+            )
         if p is None:
             step = gradient / jnp.diagonal(output_factor)[:, None]
         else:
@@ -717,6 +1017,10 @@ def vectorised_kalman_update(
             per_sample = jnp.sum(d * change**2, axis=1)
             if p is not None:
                 per_sample = per_sample - jnp.sum(p * change, axis=1) ** 2
+            if v is not None:
+                per_sample = per_sample + jnp.sum(
+                    d * jnp.matmul(v, (step**2).T), axis=1
+                )
             quadratic = weight_reuse * jnp.sum(mean_weights * per_sample)
         return output_factor, input_factor, step, quadratic
 
@@ -744,12 +1048,13 @@ def vectorised_kalman_update(
             elem.weights_output_factor,
             elem.weights_input_factor,
             elem.weights_prior_precision,
+            elem.weights_mean,
         )
         if isinstance(elem, LayerStack):
             # One belief per slice. The vectors carry the batch axis first and the
             # slice axis second; a vector p that is None has no axis to map.
             output_factor, input_factor, step, squared_change = jax.vmap(
-                advance, in_axes=(0, 0, 0, 1, 1, 1, 1)
+                advance, in_axes=(0, 0, 0, 0) + (1,) * len(vectors[i])
             )(*belief, *vectors[i])
         else:
             output_factor, input_factor, step, squared_change = advance(

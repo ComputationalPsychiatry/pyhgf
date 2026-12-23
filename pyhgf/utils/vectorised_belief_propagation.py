@@ -72,6 +72,7 @@ from pyhgf.updates.vectorised.learning.optimiser import _apply_weight_updates
 from pyhgf.updates.vectorised.learning.synaptic_uncertainty import (
     SynapticUncertaintySettings,
     _apply_synaptic_uncertainty_updates,
+    synaptic_uncertainty_precision_gradients,
     synaptic_uncertainty_vectors,
 )
 from pyhgf.updates.vectorised.learning.variational import (
@@ -765,12 +766,36 @@ def propagation_step(
 
     # Optional weight-learning phase.
     if weight_update:
+        precision_gradients = None
+        if (
+            isinstance(belief_settings, SynapticUncertaintySettings)
+            and belief_settings.precision_gradient
+        ):
+            # The predicted precision of the observations as a function of the
+            # weights: the prediction sweep of this sample, from the network that the
+            # step started from.
+            precision_gradients = synaptic_uncertainty_precision_gradients(
+                swept,
+                lambda weights: _prediction_sweep(
+                    dataclasses.replace(
+                        network,
+                        layers=(network.layers[0],)
+                        + tuple(
+                            dataclasses.replace(elem, weights_mean=matrix)
+                            for elem, matrix in zip(network.layers[1:], weights)
+                        ),
+                    ),
+                    x,
+                    time_step=time_step,
+                ),
+            )
         new_network, new_opt_state = _learn_sweep(
             swept,
             opt_state,
             optimiser,
             learning_kind,
             belief_settings,
+            precision_gradients,
         )
     else:
         new_network, new_opt_state = swept, opt_state
@@ -1095,6 +1120,7 @@ def _learn_sweep(
     optimiser: Optional[optax.GradientTransformation],
     learning_kind: str = "precision_weighted",
     belief_settings: Optional[BeliefSettings] = None,
+    precision_gradients: Optional[tuple] = None,
 ) -> tuple[VectorisedNetwork, optax.OptState]:
     """Weight-learning phase: the gradients of ``learning_kind``, then one step.
 
@@ -1124,22 +1150,37 @@ def _learn_sweep(
     with the sample as a batch of one; it reads its own gradient from the layers and
     ``learning_kind`` is not used. Every belief returns the optimiser state
     unchanged, since it carries none.
+
+    ``precision_gradients`` holds, for the weight-belief rule with its
+    ``precision_gradient`` setting, the gradient of the surprise of the observations
+    through their predicted precision
+    (:func:`~pyhgf.updates.vectorised.learning.synaptic_uncertainty.synaptic_uncertainty_precision_gradients`).
+    It is taken from the prediction sweep of the sample, which this phase does not
+    run: :func:`propagation_step` supplies it, and the rule raises
+    ``NotImplementedError`` without it.
     """
     if isinstance(belief_settings, KalmanSettings):
         vectors = jax.tree_util.tree_map(
             lambda a: a[None],
-            kalman_increment_vectors(network, belief_settings.curvature),
+            kalman_increment_vectors(
+                network, belief_settings.curvature, belief_settings.beliefs
+            ),
         )
         one = jnp.ones((1,))
         return vectorised_kalman_update(
             network, belief_settings, vectors, one, one
         ), opt_state
     if isinstance(belief_settings, SynapticUncertaintySettings):
+        if belief_settings.precision_gradient and precision_gradients is None:
+            raise NotImplementedError(
+                "precision_gradient=True needs the prediction sweep of the sample: "
+                "it is available with fit() on one sample per step."
+            )
         vectors = jax.tree_util.tree_map(
             lambda a: a[None], synaptic_uncertainty_vectors(network)
         )
         return _apply_synaptic_uncertainty_updates(
-            network, vectors, jnp.ones((1,)), belief_settings
+            network, vectors, jnp.ones((1,)), belief_settings, precision_gradients
         ), opt_state
     if isinstance(belief_settings, KroneckerSettings):
         elements = network.layers
@@ -1675,7 +1716,9 @@ def _batch_step(
         kronecker = None
         if isinstance(belief_settings, (KroneckerSettings, KalmanSettings)):
             kronecker = (
-                kalman_increment_vectors(updated, belief_settings.curvature)
+                kalman_increment_vectors(
+                    updated, belief_settings.curvature, belief_settings.beliefs
+                )
                 if isinstance(belief_settings, KalmanSettings)
                 else kronecker_increment_vectors(updated),
                 active,
@@ -1740,6 +1783,11 @@ def _batch_step(
         # curvatures over the samples, each weighted by its sample weight. The rows
         # of a weight matrix that is applied several times per sample are summed
         # with them, so weight_reuse is not read.
+        if belief_settings.precision_gradient:
+            raise NotImplementedError(
+                "precision_gradient=True is available for online learning only: "
+                "fit() on one sample per step."
+            )
         new_network = _apply_synaptic_uncertainty_updates(
             new_network,
             factors,
