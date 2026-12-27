@@ -16,7 +16,8 @@ from jax import Array
 class LayerState(eqx.Module):
     r"""Vectorised per-layer state, as an ``eqx.Module``.
 
-    Each field is an array with one entry per node in the layer.
+    Each field is an array with one entry per node in the layer, except
+    ``expected_covariance_root``, a matrix.
 
     Parameters
     ----------
@@ -51,8 +52,16 @@ class LayerState(eqx.Module):
         The effective precision of the volatility-level prediction.
     volatility_prediction_error :
         The volatility prediction error of the volatility level.
+    expected_covariance_root :
+        The lower triangular square root :math:`\hat{L}` of the predicted covariance
+        :math:`\hat{\Sigma} = \hat{L} \hat{L}^\top` of the value level, shape
+        ``(n_nodes, n_nodes)``. The prediction step of a hidden layer writes it in a
+        network with ``layer_covariance``, and the posterior update reads it (see
+        :mod:`pyhgf.updates.vectorised.volatile.covariance`). ``None`` (default) on
+        every other layer: the predicted covariance of the input layer is diagonal, and
+        no update reads that of the observed layer.
     conditional_precision :
-        The posterior precision of the value level given the states of the value
+        The posterior precision of the value level given the activations of the value
         parents, which the hidden layers of a network with ``layer_covariance`` carry
         from one sample to the next (see :class:`pyhgf.model.DeepNetwork`). ``None``
         (default) on every other layer.
@@ -73,7 +82,9 @@ class LayerState(eqx.Module):
         It is zero under ``coupling_moments="taylor"``. The precision that a layer
         carries to the next sample leaves it out (see
         :func:`pyhgf.utils.vectorised_belief_propagation.carry_precisions`).
-        ``None`` on a state built without it stands for zero.
+        ``None`` on a state built without it stands for zero. It is ``None`` in a
+        network with ``layer_covariance``, whose conditional predicted variance leaves
+        it out.
     """
 
     # Value level (external)
@@ -92,7 +103,9 @@ class LayerState(eqx.Module):
     expected_precision_vol: Optional[Array]
     effective_precision_vol: Optional[Array]
     volatility_prediction_error: Optional[Array]
-    # Set by the update sweep of a network with ``layer_covariance``.
+    # Set by the prediction sweep of a network with ``layer_covariance``.
+    expected_covariance_root: Optional[Array] = None
+    # Set by its update sweep.
     conditional_precision: Optional[Array] = None
     routed_error: Optional[Array] = None
     # Residual variance of the linearised coupling functions of the value parents

@@ -12,6 +12,10 @@ from jax import Array
 from pyhgf.coupling import Coupling
 from pyhgf.typing.vectorised import LayerParams, LayerState
 from pyhgf.updates.prediction.continuous import MIN_PREDICTED_VARIANCE
+from pyhgf.updates.vectorised.volatile.covariance import (
+    predicted_factor,
+    propagated_root,
+)
 
 
 def _predict_volatility_level(
@@ -104,6 +108,7 @@ def vectorised_layer_prediction(
     predict_precision: bool = True,
     feedforward_uncertainty: bool = False,
     coupling_moments: str = "taylor",
+    layer_covariance: bool = False,
 ) -> LayerState:
     r"""Predict expected mean/precision for all nodes in a volatile-node layer.
 
@@ -154,6 +159,24 @@ def vectorised_layer_prediction(
     ``residual_variance``, so that the precision carried to the next sample can leave
     it out.
 
+    With ``layer_covariance``, the value parents propagate the covariance of their
+    beliefs, and :math:`1 / \hat{\pi}_a` is the diagonal of the predicted covariance of
+    the layer,
+
+    .. math::
+
+        \hat{\Sigma}_a = \operatorname{diag} \left( \frac{1}{\bar{\pi}_a} \right)
+            + W \left( A_b \hat{\Sigma}_b A_b + R_b \right) W^\top, \qquad
+        \frac{1}{\bar{\pi}_a^{(k)}} = \frac{1}{\pi_a^{(k-1)}} + \Omega_a^{(k)}.
+
+    The residuals :math:`R_b` are shared by the nodes of the layer, so that their
+    variance is part of the propagated covariance under both ``coupling_moments``, and
+    ``residual_variance`` is not written. The square root of :math:`\hat{\Sigma}_a` is
+    stored in ``expected_covariance_root`` for the posterior update (see
+    :mod:`pyhgf.updates.vectorised.volatile.covariance`). An input layer has
+    :math:`\bar{\pi}_a = \pi_a`, and does not store the square root: its value is
+    observed.
+
     Parameters
     ----------
     child_state :
@@ -199,6 +222,10 @@ def vectorised_layer_prediction(
         beliefs of the value parents. Only read with ``feedforward_uncertainty`` and
         ``predict_precision``, since the moments are taken under the uncertainty that
         the value parents propagate.
+    layer_covariance :
+        Whether the value parents propagate the covariance of their beliefs rather than
+        one variance each. Requires ``feedforward_uncertainty`` and
+        ``predict_precision``. Defaults to ``False``.
     predict_precision :
         Whether the prediction step advances the precisions at all. With ``False``
         both predicted precisions are held at the layer's prior precision, the
@@ -273,8 +300,12 @@ def vectorised_layer_prediction(
     expected_mean = jnp.matmul(weights, coupled_parents)
 
     # Variance of the residuals of the linearised coupling function, which only the
-    # exact moments leave: Σ_j W[i, j]² · (Var[g_j] − A_j² / π̂_j).
-    residual_variance = jnp.zeros_like(child_state.precision)
+    # exact moments leave: Σ_j W[i, j]² · (Var[g_j] − A_j² / π̂_j). With a covariance per
+    # layer it is part of the covariance that the parents propagate.
+    residual_variance = (
+        None if layer_covariance else jnp.zeros_like(child_state.precision)
+    )
+    covariance_root = child_state.expected_covariance_root
 
     if predict_precision:
         # Value-coupling term. Linearising g around μ̂_b and marginalising over each
@@ -291,6 +322,16 @@ def vectorised_layer_prediction(
             # layer. The parent's derivative is not needed, so the autodiff call goes
             # with it.
             value_coupling_variance = jnp.zeros_like(child_state.precision)
+        elif layer_covariance:
+            # Diagonal of W (A Σ̂ A + R) Wᵀ, with Σ̂ the predicted covariance of the
+            # parent layer. The constant node never varies: its column is left out.
+            parent_root = propagated_root(
+                parent_state,
+                weights[:, : g_prime.shape[0]],
+                g_prime,
+                residual if exact_moments else None,
+            )
+            value_coupling_variance = jnp.sum(parent_root**2, axis=1)
         else:
             parent_precision = parent_state.expected_precision
             if exact_moments:
@@ -318,9 +359,10 @@ def vectorised_layer_prediction(
         # Conditional π̄_a: carried variance + volatility, no parent bleed-through
         # (the parent's Schur complement acts on this; π̂_a would double-count). With
         # the exact moments, the residual of the linearised coupling function does
-        # not depend on the parent's value and adds to the conditional variance.
+        # not depend on the parent's value and adds to the conditional variance; with a
+        # covariance per layer, the value-coupling variance holds it.
         conditional_variance = carried_variance + predicted_volatility
-        if exact_moments:
+        if residual_variance is not None:
             conditional_variance = conditional_variance + residual_variance
         conditional_expected_precision = 1.0 / jnp.maximum(
             conditional_variance, MIN_PREDICTED_VARIANCE
@@ -331,6 +373,10 @@ def vectorised_layer_prediction(
             1.0 / conditional_expected_precision + value_coupling_variance,
             MIN_PREDICTED_VARIANCE,
         )
+        if layer_covariance and not is_input_layer:
+            covariance_root = predicted_factor(
+                conditional_expected_precision, parent_root
+            )
 
         # Effective precision γ — only the volatility-driven part enters γ, since γ
         # is consumed by the volatility-coupling posterior update.
@@ -348,14 +394,21 @@ def vectorised_layer_prediction(
     # tonic-volatility contribution to the value-level expected precision is
     # dropped (matches the continuous-node treatment). The conditional and
     # marginal coincide in this regime since both lose the volatility term and
-    # there is no parent-uncertainty bleed-through to apply.
+    # there is no parent-uncertainty bleed-through to apply. With a covariance per
+    # layer, the marginal is the precision of the predictive distribution of the
+    # observations, and the conditional that of the observation noise.
     if is_input_layer:
         expected_precision = child_state.precision
-        if exact_moments:
+        conditional_expected_precision = child_state.precision
+        if layer_covariance:
+            expected_precision = 1.0 / (
+                1.0 / child_state.precision + value_coupling_variance
+            )
+        elif exact_moments:
             # The residual of the linearised coupling function adds to the variance
             # of the observation noise.
             expected_precision = 1.0 / (1.0 / child_state.precision + residual_variance)
-        conditional_expected_precision = expected_precision
+            conditional_expected_precision = expected_precision
         effective_precision = jnp.zeros_like(effective_precision)
 
     return dataclasses.replace(
@@ -368,6 +421,7 @@ def vectorised_layer_prediction(
         expected_precision_vol=expected_precision_vol,
         effective_precision_vol=effective_precision_vol,
         residual_variance=residual_variance,
+        expected_covariance_root=covariance_root,
     )
 
 

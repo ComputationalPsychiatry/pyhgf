@@ -69,10 +69,10 @@ _LAYER_PARAM_DEFAULTS: dict[str, float] = {
 }
 
 # Names of fields that can be overridden per layer (eqx.Modules expose dataclass fields).
-# These two are not overridable: the update sweep of ``layer_covariance`` writes them.
+# These three are not overridable: the sweeps of ``layer_covariance`` write them.
 _LAYER_STATE_FIELDS: frozenset[str] = frozenset(
     LayerState.__dataclass_fields__.keys()
-) - {"conditional_precision", "routed_error"}
+) - {"expected_covariance_root", "conditional_precision", "routed_error"}
 # ``prior_precision`` is not overridable: it is set from the layer's ``precision``.
 _LAYER_PARAM_FIELDS: frozenset[str] = frozenset(
     LayerParams.__dataclass_fields__.keys()
@@ -299,28 +299,34 @@ class DeepNetwork:
             Whether each layer carries a covariance matrix within a sample. With
             ``False`` (the default) the relaxed updates treat the units of a layer
             as independent. With ``True`` the predicted covariance of a layer is
-            :math:`\bar{P}_a^{-1} + J \hat{\Sigma}_b J^\top`, with
-            :math:`J = W \operatorname{diag}(g'(\hat{\mu}_b))` and
+            :math:`\bar{P}_a^{-1} + W (A_b \hat{\Sigma}_b A_b + R_b) W^\top`, with
             :math:`\hat{\Sigma}_b` the predicted covariance of the layer above, and
-            the update sends an evidence matrix bottom up, so that every layer's
+            :math:`A_b` and :math:`R_b` the slopes and the residual variances of its
+            linearised coupling function, one per unit, which ``coupling_moments``
+            selects. The update sends an evidence matrix bottom up, so that every layer's
             posterior accounts for the correlations between its units (see
             :mod:`pyhgf.updates.vectorised.volatile.covariance`). For linear
             layers this is exact Gaussian inference within a sample. Each layer's
             expected and posterior precisions are one over the diagonal of these
             covariances. Between samples a layer carries no covariance, only the
-            posterior precision of each unit given the states of its value parents.
+            posterior precision of each unit given the activations of its value parents.
             The weights that predict a hidden layer are learned from the error message
             each of its units received, as without the covariance.
             It requires ``feedforward_uncertainty=True``, ``predict_precision=True``,
-            ``update_input_layer=False``, ``coupling_moments="taylor"`` and volatile
-            layers only, the observed layer included; any other setting raises a
-            ``ValueError``. The sweeps scan the layers of a stack
+            ``update_input_layer=False`` and volatile layers only, the observed layer
+            included; any other setting raises a ``ValueError``. The sweeps scan the layers of a stack
             (:meth:`add_layer_stack`), and every ``learning_kind`` and the batch
             updates (:meth:`batch_update`) read the same error messages. With
             ``learning_kind="synaptic_uncertainty"``, the precision of a weight
             accumulates the evidence of the diagonal updates, which leaves out the
-            covariance. Each sample costs three QR decompositions and one singular value
-            decomposition per hidden layer, of matrices the size of the layer.
+            covariance. Each sample costs two QR decompositions and one singular value
+            decomposition per hidden layer, of matrices the size of the layer. With
+            ``coupling_moments="exact"``, the first QR decomposition is of a matrix with
+            one more row per unit of the layer above, and each layer adds one of a matrix
+            with one column per observed unit at most; the predicted means depend on the
+            predicted covariances, so :meth:`predict` runs the first one too. Within a
+            sample, each hidden layer stores the square root of its predicted covariance,
+            a matrix the size of the layer.
         coupling_moments :
             How the relaxed updates take the uncertainty of a value parent :math:`b`
             through a non-linear coupling function :math:`g`. With ``"taylor"``
@@ -373,12 +379,6 @@ class DeepNetwork:
                 "layer_covariance=True requires predict_precision=True: the covariance "
                 "of a layer is part of its predicted precision, which "
                 "predict_precision=False holds at the prior."
-            )
-        if layer_covariance and coupling_moments != "taylor":
-            raise ValueError(
-                "layer_covariance=True requires coupling_moments='taylor': the "
-                "covariance of a layer is propagated through the derivative of the "
-                "coupling function at the expected means."
             )
         if mean_field_updates and feedforward_uncertainty:
             raise ValueError(
@@ -1125,14 +1125,21 @@ class DeepNetwork:
                 )
             if state_overrides:
                 state = dataclasses.replace(state, **state_overrides)
-            if self.layer_covariance and i > 0:
-                # The update sweep writes the first field on every layer above the
-                # observed one, and the second on the hidden layers. They are allocated
-                # here since a scan over samples keeps the state's structure.
-                state = dataclasses.replace(state, routed_error=jnp.zeros(size))
-                if i < len(self.layer_sizes) - 1:
+            if self.layer_covariance:
+                # The sweeps write ``routed_error`` on every layer above the observed
+                # one, and the two other fields on the hidden layers. They are allocated
+                # here since a scan over samples keeps the state's structure. No sweep
+                # reads ``residual_variance``.
+                state = dataclasses.replace(state, residual_variance=None)
+                if i > 0:
+                    state = dataclasses.replace(state, routed_error=jnp.zeros(size))
+                if 0 < i < len(self.layer_sizes) - 1:
                     state = dataclasses.replace(
-                        state, conditional_precision=state.precision
+                        state,
+                        conditional_precision=state.precision,
+                        expected_covariance_root=jnp.diag(
+                            1.0 / jnp.sqrt(state.expected_precision)
+                        ),
                     )
 
             # Per-layer params with overrides
