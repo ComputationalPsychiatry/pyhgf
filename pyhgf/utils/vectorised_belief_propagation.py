@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import dataclasses
+from functools import partial
 from typing import Optional
 
 import equinox as eqx
@@ -51,6 +52,11 @@ from pyhgf.updates.vectorised.volatile import (
     vectorised_layer_prediction_error,
     vectorised_posterior_update_precision_value_level,
     vectorised_root_prediction,
+)
+from pyhgf.updates.vectorised.volatile.covariance import (
+    covariance_posterior_update,
+    message_from_child,
+    message_to_parent,
 )
 from pyhgf.updates.vectorised.volatile.posterior import _value_messages
 
@@ -121,6 +127,7 @@ def _predict_layer_from_parent(
     predict_precision: bool = True,
     feedforward_uncertainty: bool = False,
     coupling_moments: str = "taylor",
+    layer_covariance: bool = False,
 ):
     """Predict a single ``Layer`` child from a parent view."""
     if child.kind == "binary":
@@ -156,6 +163,7 @@ def _predict_layer_from_parent(
             predict_precision=predict_precision,
             feedforward_uncertainty=feedforward_uncertainty,
             coupling_moments=coupling_moments,
+            layer_covariance=layer_covariance,
         )
     return dataclasses.replace(child, state=new_state)
 
@@ -171,6 +179,7 @@ def _predict_stack_from_parent(
     predict_precision: bool = True,
     feedforward_uncertainty: bool = False,
     coupling_moments: str = "taylor",
+    layer_covariance: bool = False,
 ):
     """Top-down sweep over a ``LayerStack``.
 
@@ -196,6 +205,7 @@ def _predict_stack_from_parent(
         predict_precision=predict_precision,
         feedforward_uncertainty=feedforward_uncertainty,
         coupling_moments=coupling_moments,
+        layer_covariance=layer_covariance,
     )
 
     # xs: per-iteration data for predicting slices N-2 ... 0 from the slice above.
@@ -223,6 +233,7 @@ def _predict_stack_from_parent(
             predict_precision=predict_precision,
             feedforward_uncertainty=feedforward_uncertainty,
             coupling_moments=coupling_moments,
+            layer_covariance=layer_covariance,
         )
         return new_child_state, new_child_state
 
@@ -252,6 +263,7 @@ def _topdown_predict(
     predict_precision: bool = True,
     feedforward_uncertainty: bool = False,
     coupling_moments: str = "taylor",
+    layer_covariance: bool = False,
 ):
     """Predict ``child_elem`` from ``parent_elem``.
 
@@ -272,6 +284,7 @@ def _topdown_predict(
             predict_precision=predict_precision,
             feedforward_uncertainty=feedforward_uncertainty,
             coupling_moments=coupling_moments,
+            layer_covariance=layer_covariance,
         )
     return _predict_layer_from_parent(
         child_elem,
@@ -284,6 +297,7 @@ def _topdown_predict(
         predict_precision=predict_precision,
         feedforward_uncertainty=feedforward_uncertainty,
         coupling_moments=coupling_moments,
+        layer_covariance=layer_covariance,
     )
 
 
@@ -357,25 +371,40 @@ def _posterior_pe_layer(
     coupling_moments: str = "taylor",
     feedforward_uncertainty: bool = False,
     integrate_other_parents: bool = False,
+    message: Optional[tuple] = None,
 ):
     """Single-layer posterior update + prediction error.
 
     ``feedforward_uncertainty`` is the network's flag, which the layer's own volatility
     update reads. ``integrate_other_parents`` is :func:`_integrates_other_parents` for
     the child.
+
+    ``message`` is what the child sends in a network with ``layer_covariance``, and
+    ``None`` in the others, where the layer reads the state of the child. Returns the
+    updated layer and the message it sends to the layer above, or ``None``.
     """
-    new_state = vectorised_layer_posterior_update(
-        layer=parent.state,
-        child=child_state,
-        weights=parent.weights_mean,
-        coupling_fn=parent.coupling_fn,
-        parent_has_constant=parent.add_constant_input,
-        max_posterior_precision=max_posterior_precision,
-        child_is_input_layer=child_is_input_layer,
-        mean_field_updates=mean_field_updates,
-        coupling_moments=coupling_moments,
-        integrate_other_parents=integrate_other_parents,
-    )
+    if message is not None:
+        new_state, received = covariance_posterior_update(
+            layer=parent.state,
+            weights=parent.weights_mean,
+            coupling_fn=parent.coupling_fn,
+            message=message,
+            coupling_moments=coupling_moments,
+            max_posterior_precision=max_posterior_precision,
+        )
+    else:
+        new_state = vectorised_layer_posterior_update(
+            layer=parent.state,
+            child=child_state,
+            weights=parent.weights_mean,
+            coupling_fn=parent.coupling_fn,
+            parent_has_constant=parent.add_constant_input,
+            max_posterior_precision=max_posterior_precision,
+            child_is_input_layer=child_is_input_layer,
+            mean_field_updates=mean_field_updates,
+            coupling_moments=coupling_moments,
+            integrate_other_parents=integrate_other_parents,
+        )
     if parent.kind == "binary":
         new_state = vectorised_binary_prediction_error(layer=new_state)
     else:
@@ -388,7 +417,11 @@ def _posterior_pe_layer(
             max_posterior_precision=max_posterior_precision,
             feedforward_uncertainty=feedforward_uncertainty,
         )
-    return dataclasses.replace(parent, state=new_state)
+    if message is not None:
+        new_state, message = message_to_parent(
+            new_state, received, max_posterior_precision
+        )
+    return dataclasses.replace(parent, state=new_state), message
 
 
 def _top_precision_only(
@@ -495,6 +528,7 @@ def _posterior_pe_stack(
     feedforward_uncertainty: bool = False,
     predict_precision: bool = True,
     integrate_other_parents: bool = False,
+    message: Optional[tuple] = None,
 ):
     r"""Bottom-up sweep over a ``LayerStack``.
 
@@ -518,6 +552,11 @@ def _posterior_pe_stack(
     :func:`_integrates_other_parents` for the external child of slice 0; the scanned
     slices have a stack slice as their child, and use the stack's kind with
     ``feedforward_uncertainty`` and ``predict_precision``.
+
+    ``message`` is the message of the external child in a network with
+    ``layer_covariance`` (see :func:`_posterior_pe_layer`). It joins the carry of the
+    scan, and the message of the topmost slice is returned with the stack. Every slice
+    receives as many rows as slice 0, since a stack is as wide as the layer below it.
     """
     # The scan carry becomes a stack slice each step, so seed it with the
     # child's state coerced to the stack's volatility structure.
@@ -530,22 +569,33 @@ def _posterior_pe_stack(
         slice_params,
         slice_weights,
         child_state,
+        message,
         is_leaf_child,
         integrate_slice_parents,
     ):
-        new_state = vectorised_layer_posterior_update(
-            layer=slice_state,
-            child=child_state,
-            weights=slice_weights,
-            coupling_fn=stack.coupling_fn,
-            parent_has_constant=stack.add_constant_input,
-            max_posterior_precision=max_posterior_precision,
-            child_is_input_layer=is_leaf_child,
-            mean_field_updates=mean_field_updates,
-            coupling_moments=coupling_moments,
-            integrate_other_parents=integrate_slice_parents,
-        )
-        return vectorised_layer_prediction_error(
+        if message is not None:
+            new_state, received = covariance_posterior_update(
+                layer=slice_state,
+                weights=slice_weights,
+                coupling_fn=stack.coupling_fn,
+                message=message,
+                coupling_moments=coupling_moments,
+                max_posterior_precision=max_posterior_precision,
+            )
+        else:
+            new_state = vectorised_layer_posterior_update(
+                layer=slice_state,
+                child=child_state,
+                weights=slice_weights,
+                coupling_fn=stack.coupling_fn,
+                parent_has_constant=stack.add_constant_input,
+                max_posterior_precision=max_posterior_precision,
+                child_is_input_layer=is_leaf_child,
+                mean_field_updates=mean_field_updates,
+                coupling_moments=coupling_moments,
+                integrate_other_parents=integrate_slice_parents,
+            )
+        new_state = vectorised_layer_prediction_error(
             layer=new_state,
             params=slice_params,
             volatility_updates=volatility_updates,
@@ -554,14 +604,20 @@ def _posterior_pe_stack(
             max_posterior_precision=max_posterior_precision,
             feedforward_uncertainty=feedforward_uncertainty,
         )
+        if message is not None:
+            new_state, message = message_to_parent(
+                new_state, received, max_posterior_precision
+            )
+        return new_state, message
 
     # Boundary: slice 0 from the external child.
     slice0_state, slice0_params, slice0_weights = _stack_slice(stack, 0)
-    new_slice0 = slice_posterior_pe(
+    new_slice0, message = slice_posterior_pe(
         slice0_state,
         slice0_params,
         slice0_weights,
         child_state_init,
+        message,
         child_is_input_layer,
         integrate_other_parents,
     )
@@ -569,24 +625,26 @@ def _posterior_pe_stack(
         stack.kind, feedforward_uncertainty, predict_precision
     )
 
-    def body(child_carry_state, slice_data):
+    def body(carry, slice_data):
+        child_carry_state, child_message = carry
         slice_state, slice_params, slice_weights = slice_data
-        new_state = slice_posterior_pe(
+        new_state, new_message = slice_posterior_pe(
             slice_state,
             slice_params,
             slice_weights,
             child_carry_state,
+            child_message,
             False,
             integrate_stack_parents,
         )
-        return new_state, new_state
+        return (new_state, new_message), new_state
 
     # Slices 1 .. N-1, each from the freshly updated slice below. A single-slice
     # stack yields zero-length xs: the scan runs no steps and the concatenation
     # below just wraps slice 0.
-    _, new_states_above = jax.lax.scan(
+    (_, message), new_states_above = jax.lax.scan(
         body,
-        init=new_slice0,
+        init=(new_slice0, message),
         xs=(
             jax.tree_util.tree_map(lambda x: x[1:], stack.state),
             jax.tree_util.tree_map(lambda x: x[1:], stack.params),
@@ -598,7 +656,7 @@ def _posterior_pe_stack(
         new_slice0,
         new_states_above,
     )
-    return dataclasses.replace(stack, state=new_full_state)
+    return dataclasses.replace(stack, state=new_full_state), message
 
 
 def _bottomup_posterior_pe(
@@ -612,8 +670,13 @@ def _bottomup_posterior_pe(
     coupling_moments: str = "taylor",
     feedforward_uncertainty: bool = False,
     predict_precision: bool = True,
+    message: Optional[tuple] = None,
 ):
-    """Posterior update + prediction error for ``parent_elem`` from ``child_elem``."""
+    """Posterior update + prediction error for ``parent_elem`` from ``child_elem``.
+
+    Returns the updated element and the message it sends to the element above, which is
+    ``None`` without ``layer_covariance`` (see :func:`_posterior_pe_layer`).
+    """
     child_state, child_kind, child_is_input_layer = _child_view(child_elem)
     integrate_other_parents = _integrates_other_parents(
         child_kind, feedforward_uncertainty, predict_precision
@@ -631,6 +694,7 @@ def _bottomup_posterior_pe(
             feedforward_uncertainty=feedforward_uncertainty,
             predict_precision=predict_precision,
             integrate_other_parents=integrate_other_parents,
+            message=message,
         )
     return _posterior_pe_layer(
         parent_elem,
@@ -643,6 +707,7 @@ def _bottomup_posterior_pe(
         coupling_moments=coupling_moments,
         feedforward_uncertainty=feedforward_uncertainty,
         integrate_other_parents=integrate_other_parents,
+        message=message,
     )
 
 
@@ -1063,7 +1128,23 @@ def _prediction_sweep(
     With ``network.update_input_layer``, the top element also gets its own precision
     prediction (:func:`_predict_top_precisions`) — the only part of it a parent could
     have supplied, had there been one.
+
+    With ``network.layer_covariance``, every element is predicted from the covariance of
+    the element above rather than from one variance per node, and the hidden layers store
+    the square root of their predicted covariance for the update sweep (see
+    :func:`pyhgf.updates.vectorised.volatile.vectorised_layer_prediction`).
     """
+    if network.layer_covariance:
+        if any(element.kind != "volatile" for element in network.layers):
+            raise NotImplementedError(
+                "layer_covariance requires every layer to be volatile (Gaussian)."
+            )
+        if not (network.predict_precision and network.feedforward_uncertainty):
+            raise NotImplementedError(
+                "layer_covariance requires predict_precision=True and "
+                "feedforward_uncertainty=True."
+            )
+
     elements = list(network.layers)
     n_elements = len(elements)
 
@@ -1084,6 +1165,7 @@ def _prediction_sweep(
             predict_precision=network.predict_precision,
             feedforward_uncertainty=network.feedforward_uncertainty,
             coupling_moments=_volatile_coupling_moments(network),
+            layer_covariance=network.layer_covariance,
         )
 
     return dataclasses.replace(network, layers=tuple(elements))
@@ -1105,6 +1187,15 @@ def _update_sweep(
     only its precision moves (see :func:`_top_precision_only`). The top element holds
     observed inputs that the weight update reads back, so its value is not the
     network's to revise, only its precision is.
+
+    With ``network.layer_covariance``, each posterior update reads the message of the
+    layer below rather than its state, and combines it with the predicted covariance that
+    the prediction sweep stored (see
+    :mod:`pyhgf.updates.vectorised.volatile.covariance`). The message holds the square
+    roots of an evidence matrix and of an information vector. The prediction error of the
+    observed layer gives the first one, and the prediction error step of every hidden
+    layer gives the next one. The top element keeps its prior, and stores the information
+    vector it received (``routed_error``) for :func:`input_prediction_error`.
     """
     elements = list(network.layers)
     n_elements = len(elements)
@@ -1118,11 +1209,18 @@ def _update_sweep(
         time_step=time_step,
         feedforward_uncertainty=network.feedforward_uncertainty,
     )
+    message = None
+    if network.layer_covariance:
+        # The observed layer is known: the evidence about its prediction is the
+        # precision of the observation noise.
+        observed = elements[0].state
+        scale = jnp.sqrt(observed.conditional_expected_precision)
+        message = (jnp.diag(scale), scale * observed.value_prediction_error)
 
     # Interleaved bottom-up posterior update + prediction error on every
     # interior element.
     for i in range(1, n_elements - 1):
-        elements[i] = _bottomup_posterior_pe(
+        elements[i], message = _bottomup_posterior_pe(
             elements[i],
             elements[i - 1],
             volatility_updates=network.volatility_updates,
@@ -1132,6 +1230,24 @@ def _update_sweep(
             coupling_moments=_volatile_coupling_moments(network),
             feedforward_uncertainty=network.feedforward_uncertainty,
             predict_precision=network.predict_precision,
+            message=message,
+        )
+
+    if message is not None and n_elements > 1:
+        # The prediction error that reaches the predictors.
+        top = elements[-1]
+        evidence_root, information_root = message_from_child(
+            top.state,
+            top.weights_mean,
+            top.coupling_fn,
+            message,
+            _volatile_coupling_moments(network),
+        )
+        elements[-1] = dataclasses.replace(
+            top,
+            state=dataclasses.replace(
+                top.state, routed_error=evidence_root.T @ information_root
+            ),
         )
 
     # The top element, when asked for: precision only, mean left on the predictors.
@@ -1205,6 +1321,27 @@ def _input_prediction_error(network: VectorisedNetwork) -> jnp.ndarray:
     top layer's posterior precision — the shift the belief actually made, rather
     than the raw message that drove it.
 
+    With ``network.layer_covariance`` the message is the information vector that the
+    covariance update sends to the top layer,
+
+    .. math::
+
+        \varepsilon_x = A_x (I + \Lambda_u R_x)^{-1} W^\top G_a \nu_a, \qquad
+        \Lambda_u = W^\top G_a \Lambda_a W, \qquad
+        G_a = \bar{P}_a (\bar{P}_a + \Lambda_a)^{-1},
+
+    with :math:`A_x` and :math:`R_x` the slopes and the residual variances of the
+    coupling function of the top layer, and :math:`\bar{P}_a`, :math:`\Lambda_a` and
+    :math:`\nu_a` those of the child layer (see
+    :mod:`pyhgf.updates.vectorised.volatile.covariance`). When the child layer is the
+    observed one, :math:`G_a \Lambda_a = \bar{P}_a` and
+    :math:`G_a \nu_a = \bar{P}_a (y - \hat{\mu}_a)`. With
+    ``coupling_moments="taylor"``, the message does not depend on the precision of the
+    top layer. For linear layers it is the gradient of the log density of the
+    observations with respect to the predictors.
+    The update sweep stores it, so it is formed with the weights that predicted the
+    observations, also when a weight update follows the sweep.
+
     Must be called after the update sweep, so the child layer carries its
     posterior prediction error.
 
@@ -1226,6 +1363,8 @@ def _input_prediction_error(network: VectorisedNetwork) -> jnp.ndarray:
             "The network has a single layer: there is no layer below the "
             "input layer to route an error from."
         )
+    if network.layer_covariance:
+        return top.state.routed_error
     child_state, child_kind, child_is_input_layer = _child_view(network.layers[-2])
 
     weights = top.weights_mean
@@ -1596,16 +1735,28 @@ def carry_precisions(network: VectorisedNetwork) -> VectorisedNetwork:
     parents added to this sample's prediction is left out, since the next prediction
     adds it afresh. Without ``feedforward_uncertainty`` the conditional and the
     marginal predicted precision coincide and the posterior precision is carried
-    unchanged. Without ``carry_precision``, every volatile layer goes back to its
+    unchanged. The bottom element is clamped to the observations and receives no
+    evidence, so it carries its precision, that of the observation noise, unchanged:
+    with ``network.layer_covariance`` its expected precision is that of the predictive
+    distribution of the observations, below its conditional one, and the difference is
+    not evidence. Without ``carry_precision``, every volatile layer goes back to its
     prior precision ``params.prior_precision``. Other layer kinds are left unchanged.
 
-    With the exact coupling moments (see :func:`_volatile_coupling_moments`), the
+    With ``network.layer_covariance``, :math:`\pi_a - \hat{\pi}_a` also contains what
+    the other units of the layer reveal about the value parents they share, which is
+    not evidence on unit :math:`a`. Every hidden layer then carries the
+    ``conditional_precision`` the update sweep stored, one over the diagonal of
+    :math:`(\bar{P} + \Lambda)^{-1}`, with :math:`\bar{P}` the diagonal matrix of its
+    conditional expected precisions and :math:`\Lambda` the evidence matrix it received.
+
+    With the exact coupling moments (see :func:`_volatile_coupling_moments`) and without
+    ``network.layer_covariance``, whose conditional expected precisions leave it out, the
     value parents add a second variance to the prediction of a layer: the variance
     :math:`V^{\mathrm{res}}_a` of the residuals of their linearised coupling
     functions (``residual_variance``), which the prediction counts in the
     conditional predicted variance :math:`1/\bar{\pi}_a`. The next prediction adds it
-    afresh too, so the layer carries the evidence on top of its predicted precision
-    without this variance,
+    afresh too, so a hidden layer carries the evidence on top of its predicted
+    precision without this variance,
 
     .. math::
 
@@ -1613,9 +1764,7 @@ def carry_precisions(network: VectorisedNetwork) -> VectorisedNetwork:
             \right)^{-1},
 
     with the variance in parentheses floored at the inverse of
-    ``network.max_posterior_precision`` against rounding. The observation layer is
-    left as it is: its precision is the precision of its observation noise, which
-    is not carried.
+    ``network.max_posterior_precision`` against rounding.
     """
     if network.carry_precision and not network.feedforward_uncertainty:
         return network
@@ -1623,18 +1772,16 @@ def carry_precisions(network: VectorisedNetwork) -> VectorisedNetwork:
     exact_moments = _volatile_coupling_moments(network) == "exact"
     new_elements = []
     for elem in network.layers:
-        if elem.kind != "volatile":
+        observed = isinstance(elem, Layer) and elem.is_input_layer
+        if elem.kind != "volatile" or (observed and network.carry_precision):
             new_elements.append(elem)
             continue
         state = elem.state
-        if network.carry_precision:
+        if network.carry_precision and state.conditional_precision is not None:
+            precision = state.conditional_precision
+        elif network.carry_precision:
             conditional = state.conditional_expected_precision
-            is_input_layer = isinstance(elem, Layer) and elem.is_input_layer
-            if (
-                exact_moments
-                and not is_input_layer
-                and state.residual_variance is not None
-            ):
+            if exact_moments and state.residual_variance is not None:
                 # Predicted precision of the layer without the residual variance of
                 # the linearised coupling functions of its value parents.
                 conditional = 1.0 / jnp.maximum(
