@@ -28,6 +28,7 @@ from pyhgf.updates.vectorised.elements import (
     _volatile_coupling_moments,
 )
 from pyhgf.updates.vectorised.learning.backprop import BACKPROP_KIND
+from pyhgf.updates.vectorised.learning.covariance import covariance_weight_vectors
 from pyhgf.updates.vectorised.learning.variational import (
     VARIATIONAL_KIND,
     factorised_posterior_precisions,
@@ -112,7 +113,11 @@ def resolve_kronecker_settings(
     :math:`M_a = \operatorname{diag}(s_a)` is the precision the observations give the
     prediction of layer :math:`a`, with :math:`s_a` the relaxed effective precision
     (:func:`~pyhgf.updates.vectorised.learning.variational.relaxed_effective_precision`).
-    For the observed layer :math:`M_a` is the observation precision.
+    For the observed layer :math:`M_a` is the observation precision. With
+    ``layer_covariance`` (:class:`pyhgf.model.DeepNetwork`), :math:`\Sigma_b` is the full
+    posterior covariance of the parent layer and :math:`M_a = (\bar{P}_a^{-1} +
+    \Lambda_a^{-1})^{-1}` a full matrix (see
+    :func:`~pyhgf.updates.vectorised.learning.covariance.covariance_weight_vectors`).
 
     The product :math:`\Omega \otimes \Gamma` approximates the expected curvature of
     the log-likelihood with respect to the weights as Eq. 1 of [1]_ does: the mean of
@@ -651,6 +656,14 @@ def kronecker_increment_vectors(network: VectorisedNetwork) -> tuple:
     layer. When the element below the stack is categorical, ``p`` is zero for the
     other slices, whose output increments are diagonal.
 
+    With ``layer_covariance``, the output increment and the covariance of the
+    activations are the full matrices of
+    :func:`~pyhgf.updates.vectorised.learning.covariance.covariance_weight_vectors`
+    at the posterior beliefs. :math:`d` then holds the square root of the output
+    increment, shape ``(n_rows, n_child)``, so that the increment is :math:`d^\top d`,
+    and :math:`v` the covariance matrix, shape ``(n_in, n_in)``, so that the input
+    increment is :math:`h h^\top + v`.
+
     Parameters
     ----------
     network :
@@ -670,6 +683,13 @@ def kronecker_increment_vectors(network: VectorisedNetwork) -> tuple:
        Conference on Machine Learning, 2408 to 2417. Equation and section numbers
        refer to the extended version, arXiv:1503.05671.
     """
+    if network.layer_covariance:
+        # The square root of the output increment takes the place of its diagonal, and
+        # the covariance of the activations that of their variances.
+        return tuple(
+            None if v is None else (v[1], None, v[2], v[3])
+            for v in covariance_weight_vectors(network, "posterior")
+        )
     elements = network.layers
     precisions = factorised_posterior_precisions(network)
     coupling_moments = _volatile_coupling_moments(network)
@@ -793,7 +813,8 @@ def vectorised_kronecker_update(
         One ``(d, p, h, v)`` per element, as :func:`kronecker_increment_vectors`
         returns them, each with a leading batch axis: shape ``(batch, n_nodes)``, or
         ``(batch, n_slices, n_nodes)`` for a ``LayerStack``. A single sample is a
-        batch of one.
+        batch of one. With ``layer_covariance``, ``d`` holds the square roots of the
+        output increments and ``v`` covariance matrices, with one axis more.
     sample_weights :
         :math:`\omega`, shape ``(batch,)``, summing to one, or all zero for a batch
         that carries no data.
@@ -827,13 +848,18 @@ def vectorised_kronecker_update(
     ):
         # One weight matrix: mixes the increments of the batch into its factors and
         # preconditions its gradient.
-        output_increment = jnp.diag(output_weights @ d)
+        if d.ndim == 3:
+            output_increment = jnp.einsum("b,bri,brj->ij", output_weights, d, d)
+        else:
+            output_increment = jnp.diag(output_weights @ d)
         if p is not None:
             output_increment = output_increment - jnp.einsum(
                 "b,bi,bj->ij", output_weights, p, p
             )
-        input_increment = jnp.einsum("b,bi,bj->ij", sample_weights, h, h) + jnp.diag(
-            sample_weights @ v
+        input_increment = jnp.einsum("b,bi,bj->ij", sample_weights, h, h) + (
+            jnp.tensordot(sample_weights, v, axes=1)
+            if v.ndim == 3
+            else jnp.diag(sample_weights @ v)
         )
         # Bias-corrected factors are decayed sums, divided by their mass below.
         output_factor = kronecker_factor_update(

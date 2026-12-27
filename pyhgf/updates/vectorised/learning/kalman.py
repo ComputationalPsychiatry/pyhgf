@@ -36,6 +36,7 @@ from pyhgf.updates.vectorised.elements import (
     _stack_slice,
     _volatile_coupling_moments,
 )
+from pyhgf.updates.vectorised.learning.covariance import covariance_weight_vectors
 from pyhgf.updates.vectorised.learning.variational import (
     factorised_posterior_precisions,
     variational_gradient_vectors,
@@ -314,6 +315,21 @@ def resolve_kalman_settings(learning_kwargs: Optional[dict] = None) -> KalmanSet
     [4]_), at a step size of one over the memory. The children are taken to be
     Gaussian: a clamped categorical or binary layer is refused.
 
+    **With a covariance per layer.** With ``layer_covariance``
+    (:class:`pyhgf.model.DeepNetwork`), the units of a layer are correlated, and the
+    terms above are the matrices of
+    :func:`~pyhgf.updates.vectorised.learning.covariance.covariance_weight_vectors`.
+    With ``beliefs="predicted"``, :math:`A_t` is the full precision matrix
+    :math:`S_a = (\hat{\Sigma}_a + \Lambda_a^{-1})^{-1}` in place of
+    :math:`\operatorname{diag}(\hat{s}_t)`. For linear layers,
+    :math:`A_t \otimes \hat{h}_t \hat{h}_t^\top` is then the Fisher information of the
+    predicted mean of the observations. With ``beliefs="posterior"``, :math:`A_t` is
+    :math:`M_a = (\bar{P}_a^{-1} + \Lambda_a^{-1})^{-1}`, and the covariance matrix
+    :math:`V_b` of the coupled activations takes the place of
+    :math:`\operatorname{diag}(v)`, so that the first derivative of the energy is
+    :math:`u_a\, \bar{g}^\top - M_a W V_b`. The output factor of every layer is then a
+    full matrix.
+
     Parameters
     ----------
     learning_kwargs :
@@ -491,6 +507,13 @@ def kalman_increment_vectors(
     the difference :math:`\pi_a - \hat{\pi}_a` of the precisions that the update
     sweep leaves, and ``curvature`` is not read.
 
+    With ``layer_covariance``, the vectors come from
+    :func:`~pyhgf.updates.vectorised.learning.covariance.covariance_weight_vectors`
+    under both ``beliefs``. The output term is a full matrix, and :math:`d` holds its
+    square root, shape ``(n_rows, n_child)``, in place of its diagonal: the term is
+    :math:`d^\top d`. :math:`v` is the covariance matrix of the activations, shape
+    ``(n_in, n_in)``.
+
     A ``LayerStack`` holds one weight matrix per slice, and its vectors have a
     leading axis over the slices. The child of slice 0 is the element below the
     stack, and the child of every other slice is the slice below it, a hidden
@@ -527,6 +550,13 @@ def kalman_increment_vectors(
        the Institute of Statistical Mathematics, 44(1), 197 to 200.
        doi:10.1007/BF00048682
     """
+    if network.layer_covariance:
+        # The square root of the output term takes the place of its diagonal, and the
+        # covariance of the inputs that of their variances.
+        return tuple(
+            None if v is None else (v[0], v[1], None, *v[2:])
+            for v in covariance_weight_vectors(network, beliefs)
+        )
     elements = network.layers
     coupling_moments = _volatile_coupling_moments(network)
     if beliefs == "posterior":
@@ -792,6 +822,10 @@ def kalman_projection(
     variances :math:`v_t`. The two equations keep their form, with :math:`C_t` in
     :math:`\Gamma'` and :math:`\beta_t = \operatorname{tr}(\Gamma'^{-1} C_t) / n_b`.
 
+    In a network with ``layer_covariance``, the output terms are full matrices
+    :math:`A_t = D_t^\top D_t` given by their square roots, and the inputs have the
+    covariance matrices :math:`V_t`, with :math:`C_t = h_t h_t^\top + V_t`.
+
     Parameters
     ----------
     output_factor :
@@ -799,11 +833,13 @@ def kalman_projection(
     input_factor :
         The input factor :math:`\Gamma`, shape ``(n_in, n_in)``.
     d :
-        The diagonals :math:`d_t` of the output terms, shape ``(batch, n_child)``.
+        The diagonals :math:`d_t` of the output terms, shape ``(batch, n_child)``, or
+        the square roots :math:`D_t` of full ones, shape ``(batch, n_rows, n_child)``.
     p :
         The vectors :math:`p_t` of the output terms, shape ``(batch, n_child)``, or
-        ``None`` when every output term is diagonal. The output factor is then read
-        and returned as a diagonal matrix.
+        ``None`` when every output term is diagonal or given by its square root. With
+        diagonal output terms, the output factor is read and returned as a diagonal
+        matrix.
     h :
         The vectors :math:`h_t` of the input terms, shape ``(batch, n_in)``.
     weights :
@@ -821,7 +857,8 @@ def kalman_projection(
         The fraction :math:`\phi` of the belief that returns to the prior, between 0
         (default, none) and 1.
     v :
-        The variances :math:`v_t` of the inputs, shape ``(batch, n_in)``, or ``None``
+        The variances :math:`v_t` of the inputs, shape ``(batch, n_in)``, their
+        covariance matrices :math:`V_t`, shape ``(batch, n_in, n_in)``, or ``None``
         (default) for inputs that are known exactly.
 
     Returns
@@ -834,9 +871,17 @@ def kalman_projection(
     identity = jnp.eye(n_in, dtype=input_factor.dtype)
     prior_term = forgetting * prior_precision
     updated_output, updated_input = output_factor, input_factor
+    # Whether ``d`` holds the square roots of full output terms, and ``v`` the
+    # covariances of the inputs.
+    full_output = d.ndim == 3
+    full_input = v is not None and v.ndim == 3
     for _ in range(iterations):
         # Precision of each sample against the precision the belief holds.
-        if p is None:
+        if full_output:
+            inverse = jnp.linalg.inv(updated_output)
+            relative = jnp.sum(jnp.matmul(d, inverse) * d, axis=(1, 2)) / n_child
+            output_trace = jnp.trace(inverse) / n_child
+        elif p is None:
             inverse_diagonal = 1.0 / jnp.diagonal(updated_output)
             relative = jnp.matmul(d, inverse_diagonal) / n_child
             output_trace = jnp.mean(inverse_diagonal)
@@ -853,7 +898,9 @@ def kalman_projection(
             + prior_term * output_trace * identity
             + jnp.matmul((h * gram_weights[:, None]).T, h)
         )
-        if v is not None:
+        if full_input:
+            updated_input = updated_input + jnp.tensordot(gram_weights, v, axes=1)
+        elif v is not None:
             updated_input = updated_input + jnp.diag(jnp.matmul(gram_weights, v))
         # Size of each sample's activations under the updated input factor.
         factorisation = jax.scipy.linalg.cho_factor(updated_input)
@@ -861,7 +908,9 @@ def kalman_projection(
         leverage = (
             jnp.sum(h * jax.scipy.linalg.cho_solve(factorisation, h.T).T, axis=1) / n_in
         )
-        if v is not None:
+        if full_input:
+            leverage = leverage + jnp.sum(v * inverse, axis=(1, 2)) / n_in
+        elif v is not None:
             leverage = leverage + jnp.matmul(v, jnp.diagonal(inverse)) / n_in
         input_trace = jnp.trace(inverse) / n_in
         shrink = (
@@ -870,6 +919,14 @@ def kalman_projection(
             - jnp.sum(gram_weights * leverage)
         )
         mix = weights * weight_reuse * leverage
+        if full_output:
+            updated_output = (
+                shrink * output_factor
+                + prior_term * input_trace * jnp.eye(n_child, dtype=d.dtype)
+                + jnp.einsum("b,bri,brj->ij", mix, d, d)
+            )
+            updated_output = 0.5 * (updated_output + updated_output.T)
+            continue
         increment = jnp.matmul(mix, d) + prior_term * input_trace
         if p is None:
             updated_output = jnp.diag(shrink * jnp.diagonal(output_factor) + increment)
@@ -940,7 +997,8 @@ def vectorised_kalman_update(
         :func:`kalman_increment_vectors` returns
         them, each with a leading batch axis: shape ``(batch, n_nodes)`` for a
         ``Layer`` and ``(batch, n_slices, n_nodes)`` for a ``LayerStack``. A single
-        sample is a batch of one.
+        sample is a batch of one. With ``layer_covariance``, ``d`` holds the square
+        roots of the output terms and ``v`` covariance matrices, with one axis more.
     gradient_weights :
         :math:`\omega`, shape ``(batch,)``, summing to one: the weights of the
         samples in the mean of the batch.
@@ -996,10 +1054,14 @@ def vectorised_kalman_update(
             # The variances of the inputs shrink the weights, for the samples that
             # count as observations.
             observed = gradient_weights * (evidence_weights > 0)
-            gradient = gradient - count * weight_reuse * mean * jnp.matmul(
-                (d * observed[:, None]).T, v
-            )
-        if p is None:
+            if d.ndim == 3:
+                shrinkage = jnp.einsum(
+                    "b,bri,brj->ij", observed, d, jnp.matmul(jnp.matmul(d, mean), v)
+                )
+            else:
+                shrinkage = mean * jnp.matmul((d * observed[:, None]).T, v)
+            gradient = gradient - count * weight_reuse * shrinkage
+        if p is None and d.ndim == 2:
             step = gradient / jnp.diagonal(output_factor)[:, None]
         else:
             step = jax.scipy.linalg.cho_solve(
@@ -1014,10 +1076,18 @@ def vectorised_kalman_update(
             # Squared change of the child's prediction under the precision of each
             # sample, averaged over the samples that count as observations.
             change = jnp.matmul(h, step.T)
-            per_sample = jnp.sum(d * change**2, axis=1)
+            if d.ndim == 3:
+                per_sample = jnp.sum(jnp.einsum("bri,bi->br", d, change) ** 2, axis=1)
+            else:
+                per_sample = jnp.sum(d * change**2, axis=1)
             if p is not None:
                 per_sample = per_sample - jnp.sum(p * change, axis=1) ** 2
-            if v is not None:
+            if v is not None and d.ndim == 3:
+                moved = jnp.matmul(d, step)
+                per_sample = per_sample + jnp.sum(
+                    jnp.matmul(moved, v) * moved, axis=(1, 2)
+                )
+            elif v is not None:
                 per_sample = per_sample + jnp.sum(
                     d * jnp.matmul(v, (step**2).T), axis=1
                 )

@@ -322,11 +322,13 @@ class DeepNetwork:
             ``update_input_layer=False`` and volatile layers only, the observed layer
             included; any other setting raises a ``ValueError``. The sweeps scan the layers of a stack
             (:meth:`add_layer_stack`), and every ``learning_kind`` and the batch
-            updates (:meth:`batch_update`) read the same error messages. With
-            ``learning_kind="synaptic_uncertainty"``, the precision of a weight
-            accumulates the evidence of the diagonal updates, which leaves out the
-            covariance. Each sample costs two QR decompositions and one singular value
-            decomposition per hidden layer, of matrices the size of the layer. With
+            updates (:meth:`batch_update`) read the same error messages. The weight
+            beliefs (``"synaptic_uncertainty"``, ``"kronecker"`` and ``"kalman"``) also
+            read the evidence matrices and the covariances of the layers (see
+            :mod:`pyhgf.updates.vectorised.learning.covariance`). Each sample costs two
+            QR decompositions and one singular value decomposition per hidden layer, of
+            matrices the size of the layer, and learning a weight belief forms the
+            messages of the update a second time. With
             ``coupling_moments="exact"``, the first QR decomposition is of a matrix with
             one more row per unit of the layer above, and each layer adds one of a matrix
             with one column per observed unit at most; the predicted means depend on the

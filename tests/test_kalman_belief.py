@@ -945,3 +945,42 @@ def test_kalman_posterior_beliefs_requirements():
             learning_kwargs={"beliefs": "posterior"},
             check_gradient_health=False,
         )
+
+
+def test_projection_reads_full_terms_from_their_square_roots():
+    """Square roots of the output terms and input covariances give the same factors.
+
+    The terms with a diagonal, or a diagonal less an outer product, and with one
+    variance per input are written as full matrices too, and give the factors of the
+    vectors.
+    """
+    rng = np.random.default_rng(0)
+    batch, n_child, n_in = 5, 3, 4
+    probabilities = rng.dirichlet(np.ones(n_child), size=batch).astype(np.float32)
+    h = rng.normal(size=(batch, n_in)).astype(np.float32)
+    v = rng.uniform(0.1, 1.0, size=(batch, n_in)).astype(np.float32)
+    settings = {"iterations": 3, "prior_precision": 0.5, "forgetting": 0.2}
+    factors = jnp.diag(jnp.array([1.0, 2.0, 0.5])), 0.5 * jnp.eye(n_in)
+    diagonal = jnp.asarray(probabilities)
+    identity = np.eye(n_child, dtype=np.float32)
+    for p in (None, diagonal):
+        # A square root of diag(d) - p p^T: the columns are sqrt(d) times a projection.
+        scale = np.sqrt(probabilities)
+        roots = np.stack([
+            (identity - (0.0 if p is None else np.outer(row, row))) * row
+            for row in scale
+        ])
+        reference = kalman_projection(
+            *factors, diagonal, p, h, jnp.ones(batch), v=v, **settings
+        )
+        full = kalman_projection(
+            *factors,
+            jnp.asarray(roots),
+            None,
+            h,
+            jnp.ones(batch),
+            v=jnp.asarray(np.stack([np.diag(row) for row in v])),
+            **settings,
+        )
+        for ours, theirs in zip(full, reference, strict=True):
+            np.testing.assert_allclose(ours, theirs, rtol=1e-4, atol=1e-5)

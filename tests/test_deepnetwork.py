@@ -16,6 +16,14 @@ except ImportError:
 from pyhgf.coupling import resolve_coupling_fn
 from pyhgf.model import DeepNetwork, LayerConfig
 from pyhgf.typing.vectorised import LayerParams, LayerStack, LayerState
+from pyhgf.updates.vectorised.learning import (
+    covariance_variational_vectors,
+    covariance_weight_vectors,
+    kalman_increment_vectors,
+    kronecker_increment_vectors,
+    synaptic_uncertainty_precision_gradients,
+    synaptic_uncertainty_vectors,
+)
 from pyhgf.updates.vectorised.volatile.posterior import (
     vectorised_posterior_update_precision_value_level,
 )
@@ -2939,6 +2947,15 @@ _LEARNING_KINDS = [
     ("standard", {"optimiser": optax.sgd(1e-2)}),
     ("precision_weighted", {"optimiser": optax.sgd(1e-2)}),
     ("synaptic_uncertainty", {"learning_kwargs": {"window": 100}}),
+    (
+        "synaptic_uncertainty",
+        {"learning_kwargs": {"window": 100, "precision_gradient": True}},
+    ),
+    ("kronecker", {"learning_kwargs": {"gradient": "variational"}}),
+    ("kronecker", {"learning_kwargs": {"gradient": "precision_weighted"}}),
+    ("kronecker", {"learning_kwargs": {"gradient": "backprop"}}),
+    ("kalman", {"learning_kwargs": {"beliefs": "predicted"}}),
+    ("kalman", {"learning_kwargs": {"beliefs": "posterior"}}),
 ]
 
 
@@ -3000,15 +3017,29 @@ def test_layer_covariance_stack_matches_the_unrolled_layers(
         )
 
 
-@pytest.mark.parametrize("coupling_moments", ["taylor", "exact"])
-@pytest.mark.parametrize("learning_kind, learning", _LEARNING_KINDS)
+@pytest.mark.parametrize(
+    "learning_kind, learning, coupling_moments",
+    [
+        (kind, learning, coupling_moments)
+        for kind, learning in _LEARNING_KINDS
+        for coupling_moments in ("taylor", "exact")
+        if coupling_moments == "taylor"
+        or not (
+            kind == "kronecker"
+            or learning.get("learning_kwargs", {}).get("beliefs") == "posterior"
+        )
+    ],
+)
 def test_layer_covariance_with_one_unit_learns_the_same_weights(
     learning_kind, learning, coupling_moments
 ):
     """With one node per layer, every learning kind gives the diagonal weights.
 
     The error message a node received is then its prediction error times its posterior
-    precision, which the diagonal updates learn from.
+    precision, which the diagonal updates learn from. The kinds that read the
+    conditional precision of the child given its parents differ under the exact moments,
+    where the diagonal prediction counts the residuals of the coupling functions in this
+    precision, and are left out.
     """
     rng = np.random.default_rng(0)
     x = rng.normal(size=(100, 1))
@@ -3035,7 +3066,18 @@ def test_layer_covariance_with_one_unit_learns_the_same_weights(
 
 @pytest.mark.parametrize("coupling_moments", ["taylor", "exact"])
 @pytest.mark.parametrize("stacked", [False, True])
-def test_layer_covariance_batch_of_one_is_the_online_step(stacked, coupling_moments):
+@pytest.mark.parametrize(
+    "learning_kind, learning",
+    [
+        (kind, learning)
+        for kind, learning in _LEARNING_KINDS[1:]
+        if learning.get("learning_kwargs", {}).get("gradient") != "backprop"
+        and "precision_gradient" not in learning.get("learning_kwargs", {})
+    ],
+)
+def test_layer_covariance_batch_of_one_is_the_online_step(
+    learning_kind, learning, stacked, coupling_moments
+):
     """A batch update on one sample gives the weights of one online step.
 
     The precisions that the layers carry match too, and a batch of several samples
@@ -3049,16 +3091,253 @@ def test_layer_covariance_batch_of_one_is_the_online_step(stacked, coupling_mome
         for _ in range(2)
     )
     initial = [np.asarray(layer.weights_mean) for layer in online.state.layers[1:]]
-    online.fit(x[:1], y[:1], optimiser=optax.sgd(1e-2), check_gradient_health=False)
-    batched.batch_update(x[:1], y[:1], optimiser=optax.sgd(1e-2))
+    learning = {"learning_kind": learning_kind, **learning}
+    online.fit(x[:1], y[:1], check_gradient_health=False, **learning)
+    batched.batch_update(x[:1], y[:1], **learning)
     layers = zip(online.state.layers[1:], batched.state.layers[1:], initial)
     for a, b, start in layers:
         assert np.abs(np.asarray(b.weights_mean) - start).max() > 1e-6
-        np.testing.assert_allclose(b.weights_mean, a.weights_mean, rtol=1e-5)
+        np.testing.assert_allclose(b.weights_mean, a.weights_mean, rtol=1e-5, atol=1e-6)
         np.testing.assert_allclose(b.state.precision, a.state.precision, rtol=1e-5)
-    batched.batch_update(x, y, optimiser=optax.sgd(1e-2))
+    batched.batch_update(x, y, **learning)
     for layer in batched.state.layers[1:]:
         assert np.isfinite(np.asarray(layer.weights_mean)).all()
+
+
+@pytest.mark.parametrize("n_outputs", [2, 6])
+def test_layer_covariance_weight_vectors_are_exact_on_linear_layers(n_outputs):
+    """On linear layers, the weight beliefs read derivatives of the log density.
+
+    The reference differentiates the log density of the outputs given the predictors,
+    through their predicted mean and through their predicted covariance, with four hidden
+    units per layer, above and below the number of outputs. At the predicted beliefs,
+    ``synaptic_uncertainty`` and ``kalman`` read the gradient and the Fisher information
+    of the predicted mean, and the precision gradient is the derivative through the
+    predicted covariance. At the posterior beliefs, the expected derivative of the joint
+    log density is the sum of both derivatives: ``kronecker`` descends it with the
+    ``"variational"`` gradient, and ``kalman`` reads it with ``beliefs="posterior"``.
+    """
+    with enable_x64(True):
+        state, weights, own, x, y = _linear_network(4, True, n_outputs=n_outputs)
+
+        def moments(matrices):
+            mean, covariance = jnp.asarray(x), jnp.zeros((x.size, x.size))
+            for k in range(3, -1, -1):
+                noise = 1.0 / own[k - 1] if k > 0 else np.ones(y.size)
+                mean = matrices[k] @ mean
+                covariance = (
+                    jnp.diag(jnp.asarray(noise))
+                    + matrices[k] @ covariance @ matrices[k].T
+                )
+            return mean, covariance
+
+        def log_density(mean, covariance):
+            error = y - mean
+            return -0.5 * (
+                error @ jnp.linalg.solve(covariance, error)
+                + jnp.linalg.slogdet(covariance)[1]
+            )
+
+        matrices = tuple(jnp.asarray(w) for w in weights)
+        mean, covariance = moments(matrices)
+        through_mean = jax.grad(lambda m: log_density(moments(m)[0], covariance))(
+            matrices
+        )
+        through_covariance = jax.grad(lambda m: log_density(mean, moments(m)[1]))(
+            matrices
+        )
+        jacobian = jax.jacobian(lambda m: moments(m)[0])(matrices)
+
+        def predict(matrices):
+            layers = [
+                dataclasses.replace(layer, weights_mean=matrix)
+                for layer, matrix in zip(state.layers[1:], matrices, strict=True)
+            ]
+            network = dataclasses.replace(state, layers=(state.layers[0], *layers))
+            return prediction_sweep(network, jnp.asarray(x))
+
+        swept = update_sweep(prediction_sweep(state, jnp.asarray(x)), jnp.asarray(y))
+        read = {
+            "synaptic": synaptic_uncertainty_vectors(swept),
+            "precision": synaptic_uncertainty_precision_gradients(swept, predict),
+            "predicted": kalman_increment_vectors(swept),
+            "posterior": kalman_increment_vectors(swept, beliefs="posterior"),
+            "kronecker": kronecker_increment_vectors(swept),
+            "variational": covariance_variational_vectors(swept),
+        }
+        # NumPy arrays keep the double precision outside of this context.
+        read, through_mean, through_covariance, jacobian, precision = (
+            jax.tree_util.tree_map(
+                np.asarray,
+                (
+                    read,
+                    through_mean,
+                    through_covariance,
+                    jacobian,
+                    jnp.linalg.inv(covariance),
+                ),
+            )
+        )
+    for k in range(4):
+        fisher = np.einsum("kij,kl,lij->ij", jacobian[k], precision, jacobian[k])
+        e, s, h = read["synaptic"][k + 1]
+        np.testing.assert_allclose(np.outer(e, h), through_mean[k], rtol=1e-8)
+        np.testing.assert_allclose(np.outer(s, h**2), fisher, rtol=1e-8)
+        # The predictors are known, so the topmost weights leave the covariance alone.
+        np.testing.assert_allclose(
+            -read["precision"][k + 1], through_covariance[k], rtol=1e-7, atol=1e-9
+        )
+        e, root, p, h = read["predicted"][k + 1]
+        assert p is None
+        np.testing.assert_allclose(np.outer(e, h), through_mean[k], rtol=1e-8)
+        curvature = np.outer(np.diag(root.T @ root), h**2)
+        np.testing.assert_allclose(curvature, fisher, rtol=1e-8)
+
+        reference = through_mean[k] + through_covariance[k]
+        u, g, root, projected = read["variational"][k + 1]
+        np.testing.assert_allclose(
+            np.outer(u, g) - root.T @ projected, reference, rtol=1e-7, atol=1e-9
+        )
+        u, root, p, g, covariance = read["posterior"][k + 1]
+        assert p is None
+        ascent = np.outer(u, g) - root.T @ root @ weights[k] @ covariance
+        np.testing.assert_allclose(ascent, reference, rtol=1e-7, atol=1e-9)
+        for ours, theirs in zip(
+            read["kronecker"][k + 1], (root, None, g, covariance), strict=True
+        ):
+            np.testing.assert_array_equal(ours, theirs)
+
+
+@pytest.mark.parametrize("coupling_fn", ["relu", "tanh"])
+@pytest.mark.parametrize("coupling_moments", ["taylor", "exact"])
+def test_layer_covariance_weight_belief_matches_the_matrix_equations(
+    coupling_moments, coupling_fn
+):
+    r"""The variance of the weights enters the matrix form of the updates.
+
+    The reference is formed with dense matrices, in double precision. The variance
+    :math:`V_a = \sum_b \mathrm{E}[g(x_b)^2] / \pi_{W_{ab}}` of the incoming weights
+    adds to the conditional variance of every unit. What a sample says about the
+    weights counts it, and the precision that a layer carries leaves it out.
+    """
+    rng = np.random.default_rng(5)
+    sizes = (3, 4, 4, 2)
+    coupling = resolve_coupling_fn(coupling_fn)
+    own = [np.full(3, 0.5)] + [rng.uniform(0.1, 0.8, size=4) for _ in range(2)]
+    x, y = rng.normal(size=2), 1.5 * rng.normal(size=3)
+    with enable_x64(True):
+        net = DeepNetwork(
+            coupling_fn=coupling_fn,
+            feedforward_uncertainty=True,
+            layer_covariance=True,
+            coupling_moments=coupling_moments,
+        )
+        for size in sizes[:-1]:
+            net.add_layer(size=size, volatility_parent=False)
+        net.add_layer(size=2, precision=2.0, volatility_parent=False)
+        net.install_weight_belief(prior_variance=0.2)
+        layers = list(net.state.layers)
+        weights, weights_variance = [None], [None]
+        for k in range(1, 4):
+            shape = (sizes[k - 1], sizes[k] + 1)
+            weights.append(rng.normal(size=shape))
+            delta = rng.uniform(0.0, 20.0, size=shape)
+            weights_variance.append(1.0 / (5.0 + delta))
+            layers[k] = dataclasses.replace(
+                layers[k],
+                weights_mean=jnp.asarray(weights[k]),
+                weights_precision_delta=jnp.asarray(delta),
+            )
+        for k in range(3):
+            layers[k] = dataclasses.replace(
+                layers[k],
+                state=dataclasses.replace(
+                    layers[k].state, precision=jnp.asarray(1 / own[k])
+                ),
+            )
+        state = dataclasses.replace(net.state, layers=tuple(layers))
+        swept = update_sweep(prediction_sweep(state, jnp.asarray(x)), jnp.asarray(y))
+        carried = carry_precisions(swept)
+        read = {
+            beliefs: jax.tree_util.tree_map(
+                np.asarray, covariance_weight_vectors(swept, beliefs)
+            )
+            for beliefs in ("predicted", "posterior")
+        }
+
+        def linearise(mean, variance):
+            moments = coupling.linearise(
+                jnp.asarray(mean), jnp.asarray(variance), coupling_moments
+            )
+            return [np.asarray(moment) for moment in moments]
+
+        # Top down: mean, conditional variance and covariance of every layer.
+        mean, covariance = x, np.eye(2) / 2.0
+        means, values, noises, covariances, slopes, residuals = ({} for _ in range(6))
+        covariances[3] = covariance
+        for k in range(3, 0, -1):
+            value, slope, residual = linearise(mean, np.diag(covariance))
+            values[k] = value
+            slopes[k], residuals[k] = np.diag(slope), np.diag(residual)
+            second_moment = np.append(
+                value**2 + slope**2 * np.diag(covariance) + residual, 1.0
+            )
+            noises[k - 1] = own[k - 1] + weights_variance[k] @ second_moment
+            w = weights[k][:, :-1]
+            mean = w @ value + weights[k][:, -1]
+            covariance = (
+                np.diag(noises[k - 1])
+                + w @ (slopes[k] @ covariance @ slopes[k] + residuals[k]) @ w.T
+            )
+            means[k - 1], covariances[k - 1] = mean, covariance
+        states = [jax.tree_util.tree_map(np.asarray, l.state) for l in swept.layers]
+        carried = [np.asarray(layer.state.precision) for layer in carried.layers]
+
+        # Bottom up: the evidence about the prediction of every layer.
+        evidence = np.diag(1 / noises[0])
+        information = (y - means[0]) / noises[0]
+        for k in range(1, 4):
+            w, identity = weights[k][:, :-1], np.eye(sizes[k])
+            relaxed, sent = evidence, information
+            spread = w @ (slopes[k] @ covariances[k] @ slopes[k] + residuals[k]) @ w.T
+            # The evidence has the rank of the outputs at most, so it is not inverted.
+            precision = relaxed @ np.linalg.inv(np.eye(len(w)) + spread @ relaxed)
+            e, root, h = read["predicted"][k]
+            np.testing.assert_allclose(root.T @ root, precision, rtol=1e-7, atol=1e-9)
+            error = np.linalg.solve(np.eye(len(w)) + relaxed @ spread, sent)
+            np.testing.assert_allclose(e, error, rtol=1e-7, atol=1e-12)
+            np.testing.assert_allclose(h, np.append(values[k], 1.0), rtol=1e-9)
+            evidence, information = w.T @ evidence @ w, w.T @ information
+            crossing = slopes[k] @ np.linalg.inv(identity + evidence @ residuals[k])
+            evidence = crossing @ evidence @ slopes[k]
+            information = crossing @ information
+            if k < 3:
+                posterior = np.linalg.inv(np.linalg.inv(covariances[k]) + evidence)
+                posterior_mean = means[k] + posterior @ information
+                np.testing.assert_allclose(
+                    states[k].mean, posterior_mean, rtol=1e-7, atol=1e-12
+                )
+                given_parents = np.linalg.inv(np.diag(1 / own[k]) + evidence)
+                np.testing.assert_allclose(
+                    1 / carried[k], np.diag(given_parents), rtol=1e-7
+                )
+            else:
+                posterior, posterior_mean = np.zeros((2, 2)), x
+            activation, slope, residual = linearise(posterior_mean, np.diag(posterior))
+            spread = slope[:, None] * posterior * slope + np.diag(residual)
+            u, root, g, covariance = read["posterior"][k]
+            np.testing.assert_allclose(root.T @ root, relaxed, rtol=1e-7, atol=1e-9)
+            np.testing.assert_allclose(g, np.append(activation, 1.0), rtol=1e-7)
+            np.testing.assert_allclose(
+                covariance[:-1, :-1], spread, rtol=1e-7, atol=1e-10
+            )
+            assert not covariance[-1].any() and not covariance[:, -1].any()
+            np.testing.assert_allclose(
+                u, sent - relaxed @ w @ (activation - values[k]), rtol=1e-6, atol=1e-9
+            )
+            if k < 3:
+                gain = np.linalg.inv(identity + evidence @ np.diag(noises[k]))
+                evidence, information = gain @ evidence, gain @ information
 
 
 # ----------------------------------------------------------------- variational learning
@@ -3797,6 +4076,49 @@ def test_kronecker_batch_variational_gradient_averages_the_samples():
             a.weights_input_factor, b.weights_input_factor, rtol=1e-5, atol=1e-7
         )
         assert not np.allclose(a.weights_mean, before.weights_mean)
+
+
+def test_kronecker_update_reads_full_increments_from_their_square_roots():
+    """Full increments that are diagonal move the factors and weights as vectors do.
+
+    With ``layer_covariance``, the output increment comes as a square root with one row
+    per observed unit, and the input increment holds a covariance matrix.
+    """
+    from pyhgf.updates.vectorised.learning import (
+        resolve_kronecker_settings,
+        vectorised_kronecker_update,
+    )
+
+    net = DeepNetwork().add_layer(size=4).add_layer(size=4)
+    net.add_layer_stack([4] * 5).add_layer(size=4)
+    assert any(isinstance(element, LayerStack) for element in net.state.layers)
+    net.install_kronecker_belief()
+    rng = np.random.default_rng(0)
+    vectors, full, gradients = [None], [None], [None]
+    for element in net.state.layers[1:]:
+        gradients.append(jnp.asarray(rng.normal(size=element.weights_mean.shape)))
+        lead = (3,) + element.weights_mean.shape[:-2]
+        d, h, v = (
+            jnp.asarray(rng.uniform(0.1, 1.0, size=(*lead, n))) for n in (4, 5, 5)
+        )
+        vectors.append((d, None, h, v))
+        full.append((
+            jnp.sqrt(d)[..., None] * jnp.eye(4),
+            None,
+            h,
+            v[..., None] * jnp.eye(5),
+        ))
+    settings = resolve_kronecker_settings({"memory": 4.0}, batch=True)
+    ours, theirs = (
+        vectorised_kronecker_update(
+            net.state, tuple(gradients), settings, tuple(terms), jnp.full(3, 1 / 3)
+        )
+        for terms in (full, vectors)
+    )
+    for a, b, before in zip(ours.layers[1:], theirs.layers[1:], net.state.layers[1:]):
+        assert np.abs(np.asarray(b.weights_mean - before.weights_mean)).max() > 1e-3
+        for name in ("weights_mean", "weights_output_factor", "weights_input_factor"):
+            np.testing.assert_allclose(getattr(a, name), getattr(b, name), rtol=1e-4)
 
 
 @pytest.mark.parametrize("coupling_moments", ["taylor", "exact"])

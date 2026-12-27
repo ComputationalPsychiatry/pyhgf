@@ -25,6 +25,7 @@ from typing import Callable, NamedTuple, Optional
 
 import jax
 import jax.numpy as jnp
+from jax.scipy.linalg import solve_triangular
 
 from pyhgf.coupling import Coupling
 from pyhgf.math import leave_one_out_sum
@@ -37,6 +38,11 @@ from pyhgf.updates.vectorised.elements import (
     _stack_slice,
     _volatile_coupling_moments,
     _weights_variance,
+)
+from pyhgf.updates.vectorised.learning.covariance import covariance_weight_vectors
+from pyhgf.updates.vectorised.volatile.covariance import (
+    predicted_factor,
+    propagated_root,
 )
 
 #: Settings of the weight-belief rule and their defaults, as
@@ -243,6 +249,20 @@ def resolve_synaptic_uncertainty_settings(
     Without ``predict_precision`` the sweeps carry no variance for the weights, and
     every weight is updated as if the others were known (:math:`k_{ab} = 0`).
 
+    **With a covariance per layer.** With ``layer_covariance``
+    (:class:`pyhgf.model.DeepNetwork`), the sample constrains the predictions of the
+    units of a layer together, with the precision matrix
+    :math:`S_a = (\hat{\Sigma}_a + \Lambda_a^{-1})^{-1}` and the precision-weighted
+    prediction error :math:`e_a = (I + \Lambda_a \hat{\Sigma}_a)^{-1} \nu_a` of
+    :func:`~pyhgf.updates.vectorised.learning.covariance.covariance_weight_vectors`.
+    The relaxed update of one weight, with the others integrated, then keeps the form
+    above, with :math:`\hat{s}_a` the diagonal of :math:`S_a`. The variance of the
+    weights adds to the predicted variance of each unit and not to the covariances,
+    since the weights are independent. With ``precision_gradient``, the surprise is that
+    of all the observed units together, :math:`\tfrac12 (\delta^\top
+    \hat{\Sigma}_0^{-1} \delta + \log \det \hat{\Sigma}_0)`, with
+    :math:`\hat{\Sigma}_0` their predicted covariance.
+
     Parameters
     ----------
     learning_kwargs :
@@ -386,6 +406,10 @@ def synaptic_uncertainty_vectors(network: VectorisedNetwork) -> tuple:
     sends canonical messages in place of the relaxed ones, and every hidden child
     takes :math:`\pi^y_a = \pi_a - \hat{\pi}_a` from it.
 
+    With ``layer_covariance``, :math:`e` and :math:`\hat{h}` are those of
+    :func:`~pyhgf.updates.vectorised.learning.covariance.covariance_weight_vectors`,
+    and :math:`\hat{s}` is the diagonal of its precision matrix :math:`S_a`.
+
     Non-finite entries are set to zero.
 
     Parameters
@@ -401,6 +425,13 @@ def synaptic_uncertainty_vectors(network: VectorisedNetwork) -> tuple:
         row of ``weights_mean``. A ``LayerStack`` carries a leading slice axis on all
         three.
     """
+    if network.layer_covariance:
+        # The weights are independent under their belief: each reads the diagonal of the
+        # precision matrix of the prediction.
+        return tuple(
+            None if v is None else (v[0], jnp.sum(v[1] ** 2, axis=-2), v[2])
+            for v in covariance_weight_vectors(network)
+        )
     coupling_moments = _volatile_coupling_moments(network)
     propagates = network.feedforward_uncertainty and network.predict_precision
 
@@ -569,7 +600,8 @@ def synaptic_uncertainty_precision_gradients(
     The prediction errors are held fixed: the gradient follows the predicted precision
     only, by automatic differentiation of the prediction sweep. The marginal predicted
     precision is the one :func:`synaptic_uncertainty_vectors` gives a clamped
-    continuous child.
+    continuous child. With ``layer_covariance``, the surprise is that of the observed
+    units under their predicted covariance matrix.
 
     Parameters
     ----------
@@ -614,11 +646,27 @@ def synaptic_uncertainty_precision_gradients(
                 parent, _, matrix = _stack_slice(above, 0)
             else:
                 parent, matrix = above.state, above.weights_mean
-            _, slope, _ = Coupling.from_callable(above.coupling_fn).linearise(
+            _, slope, residual = Coupling.from_callable(above.coupling_fn).linearise(
                 parent.expected_mean,
                 1.0 / parent.expected_precision,
                 coupling_moments,
             )
+            if network.layer_covariance:
+                # The observed units are correlated: the surprise of all of them, from
+                # the square root of their predicted covariance.
+                factor = predicted_factor(
+                    predicted[0].state.conditional_expected_precision,
+                    propagated_root(
+                        parent,
+                        matrix[:, : slope.shape[-1]],
+                        slope,
+                        residual if coupling_moments == "exact" else None,
+                    ),
+                )
+                scaled = solve_triangular(factor, error, lower=True)
+                return 0.5 * jnp.sum(scaled**2) + jnp.sum(
+                    jnp.log(jnp.abs(jnp.diagonal(factor)))
+                )
             variance = variance + jnp.matmul(
                 matrix[:, : slope.shape[-1]] ** 2, slope**2 / parent.expected_precision
             )

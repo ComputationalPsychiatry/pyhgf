@@ -121,7 +121,9 @@ def factorised_posterior_precisions(network: VectorisedNetwork) -> tuple:
     :math:`b` share another parent and approximately otherwise. :math:`\Lambda_{bb}`
     is then computed here from the same messages, with each child conditioned on all
     of its parents. The two precisions are equal when every child has a single
-    parent.
+    parent. The learning rules do not read them in a network with ``layer_covariance``,
+    whose layers have a full posterior covariance (see
+    :func:`~pyhgf.updates.vectorised.learning.covariance.covariance_weight_vectors`).
 
     A ``LayerStack`` holds one layer per slice, and its precisions have a leading
     axis over the slices. The children of slice 0 are the units of the element below
@@ -375,7 +377,9 @@ def vectorised_variational_gradient(
     The child is taken to be Gaussian. For a clamped categorical or binary child,
     whose prediction passes through a link function, this is the gradient of the
     squared distance between the observations and the prediction of the weights, not
-    that of the likelihood of the layer.
+    that of the likelihood of the layer. In a network with ``layer_covariance``,
+    :func:`~pyhgf.updates.vectorised.learning.covariance.covariance_variational_vectors`
+    gives this gradient with the covariances between the units of a layer.
 
     Parameters
     ----------

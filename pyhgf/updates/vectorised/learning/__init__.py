@@ -21,6 +21,8 @@ weight matrix of a network:
   ``"kalman"``.
 - :mod:`~pyhgf.updates.vectorised.learning.optimiser`: the optax step of the two
   gradient kinds.
+- :mod:`~pyhgf.updates.vectorised.learning.covariance`: what the three weight beliefs
+  read in a network with ``layer_covariance``.
 
 The gradient kinds (``"standard"`` and ``"precision_weighted"``) hand a descent gradient
 to an optax optimiser. The weight-belief kinds (``"synaptic_uncertainty"``,
@@ -33,6 +35,10 @@ the layers. Every public name of the submodules is importable from this package.
 from pyhgf.updates.vectorised.learning.backprop import (
     BACKPROP_KIND,
     vectorised_backprop_gradient,
+)
+from pyhgf.updates.vectorised.learning.covariance import (
+    covariance_variational_vectors,
+    covariance_weight_vectors,
 )
 from pyhgf.updates.vectorised.learning.factors import (
     SEPARABLE_KINDS,
@@ -92,6 +98,8 @@ __all__ = [
     "SYNAPTIC_UNCERTAINTY_DEFAULTS",
     "SynapticUncertaintySettings",
     "VARIATIONAL_KIND",
+    "covariance_variational_vectors",
+    "covariance_weight_vectors",
     "factorised_posterior_precisions",
     "kalman_increment_vectors",
     "kalman_projection",

@@ -389,6 +389,20 @@ about each weight matrix, with no step size.
     kalman_projection
     vectorised_kalman_update
 
+Learning with a covariance per layer
+------------------------------------
+
+What the weight beliefs and the variational gradient read in a network with
+``layer_covariance=True``.
+
+.. currentmodule:: pyhgf.updates.vectorised.learning.covariance
+
+.. autosummary::
+   :toctree: generated/pyhgf.updates.vectorised.learning.covariance
+
+    covariance_weight_vectors
+    covariance_variational_vectors
+
 Model
 *****
 

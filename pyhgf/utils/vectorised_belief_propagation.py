@@ -53,6 +53,9 @@ from pyhgf.updates.vectorised.learning.backprop import (
     BACKPROP_KIND,
     vectorised_backprop_gradient,
 )
+from pyhgf.updates.vectorised.learning.covariance import (
+    covariance_variational_vectors,
+)
 from pyhgf.updates.vectorised.learning.factors import (
     _contract_factors,
     _gradient_matrix,
@@ -1322,7 +1325,14 @@ def _learn_sweep(
         ), opt_state
     if isinstance(belief_settings, KroneckerSettings):
         elements = network.layers
-        if learning_kind == VARIATIONAL_KIND:
+        if learning_kind == VARIATIONAL_KIND and network.layer_covariance:
+            grads: tuple = tuple(
+                None
+                if f is None
+                else jnp.matmul(jnp.swapaxes(f[2], -1, -2), f[3]) - _gradient_matrix(f)
+                for f in covariance_variational_vectors(network)
+            )
+        elif learning_kind == VARIATIONAL_KIND:
             precisions = factorised_posterior_precisions(network)
             variational: list = [None]
             for i in range(1, len(elements)):
@@ -1365,7 +1375,7 @@ def _learn_sweep(
                             precisions[i],
                         )
                     )
-            grads: tuple = tuple(variational)
+            grads = tuple(variational)
         elif learning_kind == BACKPROP_KIND:
             grads = vectorised_backprop_gradient(network)
         else:
@@ -1813,6 +1823,16 @@ def _batch_step(
             # The vectors of every weight matrix, which the rule reads in place of
             # a gradient.
             factors = synaptic_uncertainty_vectors(updated)
+        elif (
+            learns
+            and not kalman
+            and learning_kind == VARIATIONAL_KIND
+            and updated.layer_covariance
+        ):
+            factors = tuple(
+                None if f is None else (active * f[0], f[1], active * f[2], f[3])
+                for f in covariance_variational_vectors(updated)
+            )
         elif learns and not kalman and learning_kind == VARIATIONAL_KIND:
             # The four vectors of every weight matrix, those of the children set to
             # zero for a sample whose observed layer carries no prediction error.
@@ -1950,7 +1970,17 @@ def _batch_step(
         # A weight applied k times per sample sums the gradients and curvatures of
         # its k uses, so both contractions are scaled by weight_reuse.
         learning_weights = weights * weight_reuse
-        if learning_kind == VARIATIONAL_KIND:
+        if learning_kind == VARIATIONAL_KIND and network.layer_covariance:
+            # The second term is a sum of outer products too, one per row of the
+            # evidence that each layer passes on.
+            mean_grads = tuple(
+                None
+                if f is None
+                else jnp.einsum("b,b...ri,b...rj->...ij", learning_weights, f[2], f[3])
+                - _contract_factors(f, learning_weights)
+                for f in factors
+            )
+        elif learning_kind == VARIATIONAL_KIND:
             # The descent gradient is minus the first outer product, plus the
             # weights times the second one.
             mean_grads = tuple(
