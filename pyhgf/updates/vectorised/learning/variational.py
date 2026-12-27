@@ -27,6 +27,7 @@ from pyhgf.coupling import Coupling
 from pyhgf.typing.vectorised import LayerStack, LayerState, VectorisedNetwork
 from pyhgf.updates.vectorised.elements import (
     _EPS,
+    _child_given_activations,
     _child_view,
     _integrates_other_parents,
     _map_stack_slices,
@@ -63,6 +64,11 @@ def relaxed_effective_precision(
     clamped observed layer (:math:`\pi^y_a \to \infty`, the observations are known
     exactly) and under ``mean_field_updates``, whose posterior has no covariance
     between layers.
+
+    :math:`\bar{\pi}_a` is read from the state. With the exact coupling moments, the
+    variance :math:`1 / \bar{\pi}_a` of the prediction holds the residuals of the
+    linearised coupling functions, and the learning rules pass a state without them
+    (see :func:`vectorised_variational_gradient`).
 
     Parameters
     ----------
@@ -248,6 +254,10 @@ def variational_gradient_vectors(
     prediction = jnp.matmul(matrix, activation)
     if parent_has_constant:
         prediction = prediction + weights[:, -1]
+    # The residuals of the coupling functions are in the variance of the activations.
+    child_state = _child_given_activations(
+        child_state, parent_state, weights, coupling_fn, coupling_moments
+    )
     conditional = child_state.conditional_expected_precision
     shrink = relaxed_effective_precision(
         child_state, child_is_input_layer, mean_field_updates
@@ -321,6 +331,10 @@ def vectorised_variational_gradient(
     :math:`v_b = A_b^2 / \pi_b + R_b`. With ``coupling_moments="taylor"`` this is
     :math:`\bar{g}_b = g(\mu_b)` and :math:`v_b = g'(\mu_b)^2 / \pi_b`; with
     ``"exact"``, they are the moments of :math:`g(x_b)` under the posterior belief.
+    :math:`\bar{\pi}_a` is the precision of the child given the activations
+    :math:`g(x_b)`, whose residuals :math:`v_b` counts: with ``"exact"``, the variance
+    that the residuals under the predicted beliefs add to the conditional variance of
+    the child is taken out of it.
     :math:`\pi_b` is ``parent_precision``, the precision of the parent under a belief
     that factorises over the units of its layer
     (:func:`factorised_posterior_precisions`). On the relaxed edge the posterior

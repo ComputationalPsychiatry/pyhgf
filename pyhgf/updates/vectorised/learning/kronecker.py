@@ -23,6 +23,7 @@ from pyhgf.coupling import Coupling
 from pyhgf.typing.vectorised import LayerStack, VectorisedNetwork
 from pyhgf.updates.vectorised.elements import (
     _EPS,
+    _child_given_activations,
     _child_view,
     _map_stack_slices,
     _volatile_coupling_moments,
@@ -623,7 +624,9 @@ def kronecker_increment_vectors(network: VectorisedNetwork) -> tuple:
     - a volatile child contributes its relaxed effective precision
       (:func:`~pyhgf.updates.vectorised.learning.variational.relaxed_effective_precision`),
       which is the observation precision at the clamped observed layer, and ``p`` is
-      ``None``;
+      ``None``. It is read given the activations of the parents: with the exact
+      coupling moments, the residual variances :math:`R_b` below count in :math:`v`
+      and not in the conditional variance of the child;
     - a clamped categorical child contributes the Fisher information of its
       likelihood with respect to the logits, :math:`\operatorname{diag}(\mathbf{p}) -
       \mathbf{p}\mathbf{p}^\top`, with :math:`\mathbf{p}` its predicted probabilities:
@@ -710,7 +713,7 @@ def kronecker_increment_vectors(network: VectorisedNetwork) -> tuple:
 
         def matrix_vectors(
             parent_state,
-            _,
+            weights,
             child_state,
             child_kind,
             child_is_input_layer,
@@ -718,9 +721,9 @@ def kronecker_increment_vectors(network: VectorisedNetwork) -> tuple:
             parent=parent,
             zero_p=zero_p,
         ):
-            # The vectors of one weight matrix: ``parent_state`` and ``precision``
-            # are those of one layer, the element ``parent`` gives what its layers
-            # share.
+            # The vectors of one weight matrix: ``parent_state``, ``weights`` and
+            # ``precision`` are those of one layer, the element ``parent`` gives what
+            # its layers share.
             if child_kind == "categorical":
                 d = p = child_state.expected_mean
             elif child_kind == "binary":
@@ -728,7 +731,15 @@ def kronecker_increment_vectors(network: VectorisedNetwork) -> tuple:
                 d, p = prob * (1.0 - prob), None
             else:
                 d = relaxed_effective_precision(
-                    child_state, child_is_input_layer, network.mean_field_updates
+                    _child_given_activations(
+                        child_state,
+                        parent_state,
+                        weights,
+                        parent.coupling_fn,
+                        coupling_moments,
+                    ),
+                    child_is_input_layer,
+                    network.mean_field_updates,
                 )
                 p = jnp.zeros_like(d) if zero_p else None
             variance = 1.0 / jnp.maximum(precision, _EPS)

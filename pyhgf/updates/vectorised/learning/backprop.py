@@ -10,8 +10,8 @@ Its descent gradient is the gradient, by automatic differentiation, of
     \tfrac12 \sum_k \bar{\pi}_{0,k} \big( y_k - \hat{y}_k \big)^2,
 
 with :math:`y` the posterior mean of the observed (bottom) layer, the observation it is
-clamped to, :math:`\bar{\pi}_0` its conditional expected precision, and :math:`\hat{y}`
-the forward pass of the network: from the mean of the top layer down, each layer set to
+clamped to, :math:`\bar{\pi}_0` its expected precision given the activations of the
+layer above it, and :math:`\hat{y}` the forward pass of the network: from the mean of the top layer down, each layer set to
 the value its parents predict through their coupling functions. The hidden beliefs the
 update sweep inferred are not read, so this is the gradient backpropagation computes
 for the same weights. Under the relaxed updates (not ``mean_field_updates``), as the
@@ -31,6 +31,11 @@ import jax
 import jax.numpy as jnp
 
 from pyhgf.typing.vectorised import LayerStack, VectorisedNetwork
+from pyhgf.updates.vectorised.elements import (
+    _child_given_activations,
+    _stack_slice,
+    _volatile_coupling_moments,
+)
 
 #: The ``gradient`` setting of ``"kronecker"`` that ignores the inference: the gradient
 #: of the precision-weighted squared error of the network's forward pass, by automatic
@@ -46,7 +51,8 @@ def vectorised_backprop_gradient(network: VectorisedNetwork) -> tuple:
     matrix, by automatic differentiation. :math:`y` and :math:`\bar{\pi}_0` are read
     from the observed layer, and the forward pass starts from the mean of the top
     layer, so ``network`` is read after the update sweep. The hidden layers' beliefs
-    are not read.
+    are not read, except with the exact coupling moments, where the variance that the
+    residuals of the coupling functions add to :math:`1 / \bar{\pi}_0` is taken out.
 
     Parameters
     ----------
@@ -72,7 +78,18 @@ def vectorised_backprop_gradient(network: VectorisedNetwork) -> tuple:
         )
     top = len(elements) - 1
     target = elements[0].state.mean
-    precision = elements[0].state.conditional_expected_precision
+    above = elements[1]
+    above_state, above_weights = above.state, above.weights_mean
+    if isinstance(above, LayerStack):
+        above_state, _, above_weights = _stack_slice(above, 0)
+    # An observed layer with a covariance per layer does not hold the residuals.
+    precision = _child_given_activations(
+        elements[0].state,
+        above_state,
+        above_weights,
+        above.coupling_fn,
+        "taylor" if network.layer_covariance else _volatile_coupling_moments(network),
+    ).conditional_expected_precision
 
     def loss(weights):
         value = elements[top].state.mean

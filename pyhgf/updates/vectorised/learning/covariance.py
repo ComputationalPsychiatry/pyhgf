@@ -13,12 +13,8 @@ of the update instead.
 
 :func:`covariance_weight_vectors` reads every weight matrix of a network, and
 :func:`covariance_variational_vectors` gives the variational gradient. With one unit per
-layer and ``coupling_moments="taylor"``, they give the vectors that the same learning
-kinds read without ``layer_covariance``. With ``coupling_moments="exact"``, the vectors
-read at the predicted beliefs are still the same. Those read at the posterior beliefs
-differ: the residuals :math:`R_b` of the coupling functions are part of the variance of
-the activations here, and not of the conditional variance :math:`\bar{P}_a^{-1}` of the
-child, while the diagonal prediction also counts them in the latter.
+layer, they give the vectors that the same learning kinds read without
+``layer_covariance``.
 """
 
 from __future__ import annotations

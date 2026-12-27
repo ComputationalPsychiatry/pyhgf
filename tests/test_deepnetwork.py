@@ -23,6 +23,7 @@ from pyhgf.updates.vectorised.learning import (
     kronecker_increment_vectors,
     synaptic_uncertainty_precision_gradients,
     synaptic_uncertainty_vectors,
+    vectorised_backprop_gradient,
 )
 from pyhgf.updates.vectorised.volatile.posterior import (
     vectorised_posterior_update_precision_value_level,
@@ -3017,29 +3018,15 @@ def test_layer_covariance_stack_matches_the_unrolled_layers(
         )
 
 
-@pytest.mark.parametrize(
-    "learning_kind, learning, coupling_moments",
-    [
-        (kind, learning, coupling_moments)
-        for kind, learning in _LEARNING_KINDS
-        for coupling_moments in ("taylor", "exact")
-        if coupling_moments == "taylor"
-        or not (
-            kind == "kronecker"
-            or learning.get("learning_kwargs", {}).get("beliefs") == "posterior"
-        )
-    ],
-)
+@pytest.mark.parametrize("coupling_moments", ["taylor", "exact"])
+@pytest.mark.parametrize("learning_kind, learning", _LEARNING_KINDS)
 def test_layer_covariance_with_one_unit_learns_the_same_weights(
     learning_kind, learning, coupling_moments
 ):
     """With one node per layer, every learning kind gives the diagonal weights.
 
     The error message a node received is then its prediction error times its posterior
-    precision, which the diagonal updates learn from. The kinds that read the
-    conditional precision of the child given its parents differ under the exact moments,
-    where the diagonal prediction counts the residuals of the coupling functions in this
-    precision, and are left out.
+    precision, which the diagonal updates learn from.
     """
     rng = np.random.default_rng(0)
     x = rng.normal(size=(100, 1))
@@ -4184,7 +4171,8 @@ def test_kronecker_learning_reads_the_coupling_moments_of_the_sweeps(coupling_mo
         )
         np.testing.assert_allclose(coupled, activation, rtol=1e-10)
         np.testing.assert_allclose(coupled_variance, spread, rtol=1e-10)
-        conditional = np.asarray(observed.state.conditional_expected_precision)
+        # Given the activations, the observed layer has the precision of its noise.
+        conditional = np.asarray(observed.state.precision)
         np.testing.assert_allclose(shrink, conditional, rtol=1e-10)
         np.testing.assert_allclose(
             noise,
@@ -4201,6 +4189,106 @@ def test_kronecker_learning_reads_the_coupling_moments_of_the_sweeps(coupling_mo
         )
     finally:
         jax.config.update("jax_enable_x64", False)
+
+
+@pytest.mark.parametrize("weight_belief", [False, True])
+def test_exact_moments_count_the_coupling_residuals_once(weight_belief):
+    r"""The precision that the weights are learned with leaves the residuals out.
+
+    With the exact moments, the prediction adds the variance :math:`\sum_b W_{ab}^2 R_b`
+    of the residuals of the coupling functions to the conditional variance of every
+    unit. The Kronecker-factored and the Kalman weight beliefs count :math:`R_b` in the
+    variance of the activations, so their output increments and the errors of the
+    gradients are formed from the own variance of the unit alone, plus that of uncertain
+    weights. A ``LayerStack`` reads the same terms.
+    """
+    size, depth = 4, 5
+    rng = np.random.default_rng(0)
+    x, y = rng.normal(size=size), rng.normal(size=size)
+    terms = {}
+    with enable_x64(True):
+        for stacked in (False, True):
+            net = DeepNetwork(
+                coupling_fn="relu",
+                feedforward_uncertainty=True,
+                coupling_moments="exact",
+            )
+            net.add_layer(size=size, precision=2.0, volatility_parent=False)
+            if stacked:
+                net.add_layer_stack([size] * depth, volatility_parent=False)
+            else:
+                for _ in range(depth):
+                    net.add_layer(size=size, volatility_parent=False)
+            net.add_layer(size=size, precision=5.0, volatility_parent=False)
+            net = net.weight_initialisation("he", key=jax.random.key(1))
+            if weight_belief:
+                net.install_weight_belief(prior_variance=0.1)
+            assert isinstance(net.state.layers[1], LayerStack) == stacked
+            swept = update_sweep(
+                prediction_sweep(net.state, jnp.asarray(x)), jnp.asarray(y)
+            )
+            terms[stacked] = jax.tree_util.tree_map(
+                np.asarray,
+                (
+                    kronecker_increment_vectors(swept),
+                    kalman_increment_vectors(swept, beliefs="posterior"),
+                    vectorised_backprop_gradient(swept),
+                ),
+            )
+            if not stacked:
+                before, after = net.state.layers, swept.layers
+
+        relu = resolve_coupling_fn("relu")
+        for k in range(1, depth + 2):
+            child, parent = after[k - 1].state, after[k].state
+            weights = np.asarray(after[k].weights_mean)
+            value, slope, residual = relu.linearise(
+                parent.expected_mean, 1.0 / parent.expected_precision, "exact"
+            )
+            variance = 1.0 / np.asarray(before[k - 1].state.precision)
+            if weight_belief:
+                second_moment = (
+                    value**2 + slope**2 / parent.expected_precision + residual
+                )
+                variance = variance + 0.1 * (np.sum(second_moment) + 1.0)
+            residuals = weights[:, :-1] ** 2 @ np.asarray(residual)
+            assert np.all(residuals > 0.0)
+            np.testing.assert_allclose(
+                1.0 / child.conditional_expected_precision,
+                variance + residuals,
+                rtol=1e-6,
+            )
+            expected = 1.0 / variance
+            if k > 1:
+                evidence = np.asarray(child.precision - child.expected_precision)
+                expected = expected * evidence / (expected + evidence)
+            kronecker, kalman, backprop = (term[k] for term in terms[False])
+            np.testing.assert_allclose(kronecker[0], expected, rtol=1e-6)
+            np.testing.assert_allclose(kalman[1], expected, rtol=1e-6)
+            if k == 1:
+                noise = y - weights @ kalman[3]
+                np.testing.assert_allclose(kalman[0], expected * noise, rtol=1e-6)
+                forward = x
+                for layer in after[:1:-1]:
+                    matrix = np.asarray(layer.weights_mean)
+                    forward = matrix @ np.append(np.maximum(forward, 0.0), 1.0)
+                activation = np.append(np.maximum(forward, 0.0), 1.0)
+                error = expected * (y - weights @ activation)
+                np.testing.assert_allclose(
+                    backprop, -np.outer(error, activation), rtol=1e-6, atol=1e-12
+                )
+
+    # The stack has one entry per slice, the top layer its own.
+    for unrolled, stacked in zip(terms[False], terms[True], strict=True):
+        for k in range(1, depth + 2):
+            entry = stacked[2]
+            if k <= depth:
+                entry = jax.tree_util.tree_map(lambda a, k=k: a[k - 1], stacked[1])
+            jax.tree_util.tree_map(
+                lambda a, b: np.testing.assert_allclose(a, b, rtol=1e-6, atol=1e-10),
+                entry,
+                unrolled[k],
+            )
 
 
 def test_kronecker_variational_gradient_warns_under_mean_field_updates():

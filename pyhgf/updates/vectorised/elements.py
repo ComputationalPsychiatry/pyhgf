@@ -10,12 +10,14 @@ kind, so that neither has to branch on the element type.
 
 from __future__ import annotations
 
-from typing import Any, Optional
+import dataclasses
+from typing import Any, Callable, Optional
 
 import jax
 import jax.numpy as jnp
 
-from pyhgf.typing.vectorised import LayerStack, VectorisedNetwork
+from pyhgf.coupling import Coupling
+from pyhgf.typing.vectorised import LayerStack, LayerState, VectorisedNetwork
 
 #: Floor applied to precisions before any division.
 _EPS = 1e-30
@@ -127,6 +129,53 @@ def _volatile_coupling_moments(network: VectorisedNetwork) -> str:
     ):
         return network.coupling_moments
     return "taylor"
+
+
+def _child_given_activations(
+    child_state: LayerState,
+    parent_state: LayerState,
+    weights: jnp.ndarray,
+    coupling_fn: Callable,
+    coupling_moments: str,
+) -> LayerState:
+    r"""Condition a child on the coupled activations of its parents.
+
+    The conditional expected precision :math:`\bar{\pi}_a` of the prediction is that of
+    the child given the values :math:`x_b` of its parents. With the exact coupling
+    moments, each activation :math:`g(x_b)` is a linear function of :math:`x_b` plus a
+    residual of variance :math:`R_b` that :math:`x_b` leaves unknown, so
+    :math:`1 / \bar{\pi}_a` holds :math:`\sum_b W_{ab}^2 R_b`. The gradient and the
+    curvature of the weights condition the child on the activations themselves, which
+    hold their residuals, and count :math:`R_b` in the variance of :math:`g(x_b)`. The
+    precision they read is
+
+    .. math::
+
+        \Big( \frac{1}{\bar{\pi}_a} - \sum_b W_{ab}^2 R_b \Big)^{-1},
+
+    with :math:`R_b` under the predicted belief of the parent, as the prediction counts
+    it. The variance of uncertain weights stays in it. The first-order expansion leaves
+    no residual, and the state is returned as it is.
+
+    Returns the state of the child with this precision as its
+    ``conditional_expected_precision``.
+    """
+    if coupling_moments != "exact":
+        return child_state
+    _, _, residual = Coupling.from_callable(coupling_fn).linearise(
+        parent_state.expected_mean,
+        1.0 / parent_state.expected_precision,
+        coupling_moments,
+    )
+    variance = 1.0 / child_state.conditional_expected_precision
+    # The difference is known up to the rounding of the variance it is taken from.
+    remaining = jnp.maximum(
+        variance - jnp.matmul(weights[:, : residual.shape[-1]] ** 2, residual),
+        jnp.finfo(variance.dtype).eps * variance,
+    )
+    return dataclasses.replace(
+        child_state, conditional_expected_precision=1.0 / remaining
+    )
 
 
 def _integrates_other_parents(
