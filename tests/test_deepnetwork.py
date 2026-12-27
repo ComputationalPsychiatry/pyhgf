@@ -2,6 +2,7 @@
 
 import dataclasses
 
+import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -21,6 +22,7 @@ from pyhgf.updates.vectorised.learning import (
     covariance_weight_vectors,
     kalman_increment_vectors,
     kronecker_increment_vectors,
+    resolve_kronecker_settings,
     synaptic_uncertainty_precision_gradients,
     synaptic_uncertainty_vectors,
     vectorised_backprop_gradient,
@@ -29,6 +31,7 @@ from pyhgf.updates.vectorised.volatile.posterior import (
     vectorised_posterior_update_precision_value_level,
 )
 from pyhgf.utils.vectorised_belief_propagation import (
+    batch_step,
     carry_precisions,
     input_prediction_error,
     learn_sweep,
@@ -3089,6 +3092,43 @@ def test_layer_covariance_batch_of_one_is_the_online_step(
     batched.batch_update(x, y, **learning)
     for layer in batched.state.layers[1:]:
         assert np.isfinite(np.asarray(layer.weights_mean)).all()
+
+
+@pytest.mark.parametrize("gradient", ["variational", "precision_weighted", "backprop"])
+def test_layer_covariance_kronecker_forms_the_messages_once(gradient):
+    """The gradient and the factors of the Kronecker belief share one message pass.
+
+    Each message takes one singular value decomposition per hidden layer: one in the
+    learning step, and one more in the update sweep that a batch step also runs.
+    """
+    net = _deep_covariance_network(False)
+    net.install_kronecker_belief()
+    x, y = jnp.ones((2, 4)), jnp.ones((2, 3))
+    settings = resolve_kronecker_settings({"gradient": gradient})
+
+    def decompositions(jaxpr):
+        count = 0
+        for equation in jaxpr.eqns:
+            count += equation.primitive.name == "svd"
+            for value in jax.tree_util.tree_leaves(
+                equation.params, is_leaf=lambda v: hasattr(v, "eqns")
+            ):
+                inner = getattr(value, "jaxpr", value)
+                if hasattr(inner, "eqns"):
+                    count += decompositions(inner)
+        return count
+
+    n_hidden = len(net.state.layers) - 2
+    swept = update_sweep(prediction_sweep(net.state, x[0]), y[0])
+    learning, _, _ = eqx.filter_make_jaxpr(learn_sweep)(
+        swept, None, None, gradient, settings
+    )
+    assert decompositions(learning.jaxpr) == n_hidden
+    if gradient != "backprop":
+        batch, _, _ = eqx.filter_make_jaxpr(batch_step)(
+            net.state, None, x, y, None, gradient, belief_settings=settings
+        )
+        assert decompositions(batch.jaxpr) == 2 * n_hidden
 
 
 @pytest.mark.parametrize("n_outputs", [2, 6])

@@ -55,6 +55,7 @@ from pyhgf.updates.vectorised.learning.backprop import (
 )
 from pyhgf.updates.vectorised.learning.covariance import (
     covariance_variational_vectors,
+    covariance_weight_vectors,
 )
 from pyhgf.updates.vectorised.learning.factors import (
     _contract_factors,
@@ -1325,12 +1326,19 @@ def _learn_sweep(
         ), opt_state
     if isinstance(belief_settings, KroneckerSettings):
         elements = network.layers
+        # The variational gradient and the increments of the factors read the same
+        # vectors, whose computation forms the messages between the layers.
+        posterior_vectors = (
+            covariance_weight_vectors(network, "posterior")
+            if network.layer_covariance
+            else None
+        )
         if learning_kind == VARIATIONAL_KIND and network.layer_covariance:
             grads: tuple = tuple(
                 None
                 if f is None
                 else jnp.matmul(jnp.swapaxes(f[2], -1, -2), f[3]) - _gradient_matrix(f)
-                for f in covariance_variational_vectors(network)
+                for f in covariance_variational_vectors(network, posterior_vectors)
             )
         elif learning_kind == VARIATIONAL_KIND:
             precisions = factorised_posterior_precisions(network)
@@ -1383,7 +1391,7 @@ def _learn_sweep(
                 _gradient_matrix(f) for f in _weight_quantities(network, learning_kind)
             )
         vectors = jax.tree_util.tree_map(
-            lambda a: a[None], kronecker_increment_vectors(network)
+            lambda a: a[None], kronecker_increment_vectors(network, posterior_vectors)
         )
         new_network = vectorised_kronecker_update(
             network, grads, belief_settings, vectors, jnp.ones((1,))
@@ -1818,6 +1826,14 @@ def _batch_step(
         active = jnp.any(observed.mean != observed.expected_mean).astype(
             observed.mean.dtype
         )
+        # The variational gradient and the increments of the Kronecker factors read
+        # the same vectors, whose computation forms the messages between the layers.
+        posterior_vectors = (
+            covariance_weight_vectors(updated, "posterior")
+            if isinstance(belief_settings, KroneckerSettings)
+            and updated.layer_covariance
+            else None
+        )
         factors = None
         if synaptic:
             # The vectors of every weight matrix, which the rule reads in place of
@@ -1831,7 +1847,7 @@ def _batch_step(
         ):
             factors = tuple(
                 None if f is None else (active * f[0], f[1], active * f[2], f[3])
-                for f in covariance_variational_vectors(updated)
+                for f in covariance_variational_vectors(updated, posterior_vectors)
             )
         elif learns and not kalman and learning_kind == VARIATIONAL_KIND:
             # The four vectors of every weight matrix, those of the children set to
@@ -1892,7 +1908,7 @@ def _batch_step(
                     updated, belief_settings.curvature, belief_settings.beliefs
                 )
                 if isinstance(belief_settings, KalmanSettings)
-                else kronecker_increment_vectors(updated),
+                else kronecker_increment_vectors(updated, posterior_vectors),
                 active,
             )
         return (

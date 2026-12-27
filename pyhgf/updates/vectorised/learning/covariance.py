@@ -19,6 +19,8 @@ layer, they give the vectors that the same learning kinds read without
 
 from __future__ import annotations
 
+from typing import Optional
+
 import jax
 import jax.numpy as jnp
 from jax.scipy.linalg import solve_triangular
@@ -211,7 +213,9 @@ def covariance_weight_vectors(
     return tuple(out)
 
 
-def covariance_variational_vectors(network: VectorisedNetwork) -> tuple:
+def covariance_variational_vectors(
+    network: VectorisedNetwork, posterior_vectors: Optional[tuple] = None
+) -> tuple:
     r"""Return the factors of the variational gradient, with a covariance per layer.
 
     The descent gradient of a weight matrix under the posterior of the beliefs is
@@ -234,6 +238,10 @@ def covariance_variational_vectors(network: VectorisedNetwork) -> tuple:
     ----------
     network :
         The network after the update sweep on one sample.
+    posterior_vectors :
+        The result of :func:`covariance_weight_vectors` on this network at the
+        posterior beliefs, for a caller that also reads it for something else.
+        ``None`` (default) computes it here.
 
     Returns
     -------
@@ -243,10 +251,10 @@ def covariance_variational_vectors(network: VectorisedNetwork) -> tuple:
         :math:`K_a`, shape ``(n_rows, n_in)``. A ``LayerStack`` carries a leading slice
         axis on every array.
     """
+    if posterior_vectors is None:
+        posterior_vectors = covariance_weight_vectors(network, "posterior")
     factors: list = [None]
-    for element, vectors in zip(
-        network.layers[1:], covariance_weight_vectors(network, "posterior")[1:]
-    ):
+    for element, vectors in zip(network.layers[1:], posterior_vectors[1:], strict=True):
         error, root, activation, covariance = vectors
         projected = jnp.matmul(jnp.matmul(root, element.weights_mean), covariance)
         factors.append((error, activation, root, projected))

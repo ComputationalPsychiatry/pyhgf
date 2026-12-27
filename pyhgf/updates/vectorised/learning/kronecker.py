@@ -612,7 +612,9 @@ def kronecker_slow_mean_update(
     return jnp.where(finite, advanced, slow_mean)
 
 
-def kronecker_increment_vectors(network: VectorisedNetwork) -> tuple:
+def kronecker_increment_vectors(
+    network: VectorisedNetwork, posterior_vectors: Optional[tuple] = None
+) -> tuple:
     r"""Return the vectors of one sample's Kronecker increments, per element.
 
     Must run after the update sweep. For the weights of element :math:`i`, predicting
@@ -671,6 +673,11 @@ def kronecker_increment_vectors(network: VectorisedNetwork) -> tuple:
     ----------
     network :
         The network after the update sweep on one sample.
+    posterior_vectors :
+        Read with ``layer_covariance`` only: the result of
+        :func:`~pyhgf.updates.vectorised.learning.covariance.covariance_weight_vectors`
+        on this network at the posterior beliefs, for a caller that also reads it for
+        the gradient. ``None`` (default) computes it here.
 
     Returns
     -------
@@ -689,9 +696,10 @@ def kronecker_increment_vectors(network: VectorisedNetwork) -> tuple:
     if network.layer_covariance:
         # The square root of the output increment takes the place of its diagonal, and
         # the covariance of the activations that of their variances.
+        if posterior_vectors is None:
+            posterior_vectors = covariance_weight_vectors(network, "posterior")
         return tuple(
-            None if v is None else (v[1], None, v[2], v[3])
-            for v in covariance_weight_vectors(network, "posterior")
+            None if v is None else (v[1], None, v[2], v[3]) for v in posterior_vectors
         )
     elements = network.layers
     precisions = factorised_posterior_precisions(network)
