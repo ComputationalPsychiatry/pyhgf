@@ -1350,7 +1350,7 @@ def _learn_sweep(
                     parent_state,
                     weights,
                     child_state,
-                    _,
+                    child_kind,
                     child_is_input_layer,
                     precision,
                     parent=parent,
@@ -1365,6 +1365,7 @@ def _learn_sweep(
                         mean_field_updates=network.mean_field_updates,
                         parent_precision=precision,
                         coupling_moments=_volatile_coupling_moments(network),
+                        child_kind=child_kind,
                     )
 
                 if isinstance(parent, LayerStack):
@@ -1862,7 +1863,7 @@ def _batch_step(
                     parent_state,
                     matrix,
                     child_state,
-                    _,
+                    child_kind,
                     child_is_input_layer,
                     precision,
                     parent=parent,
@@ -1877,6 +1878,7 @@ def _batch_step(
                         mean_field_updates=updated.mean_field_updates,
                         parent_precision=precision,
                         coupling_moments=_volatile_coupling_moments(updated),
+                        child_kind=child_kind,
                     )
 
                 if isinstance(parent, LayerStack):

@@ -24,6 +24,7 @@ from typing import Callable, Optional
 import jax.numpy as jnp
 
 from pyhgf.coupling import Coupling
+from pyhgf.math import relaxed_edge_factors
 from pyhgf.typing.vectorised import LayerStack, LayerState, VectorisedNetwork
 from pyhgf.updates.vectorised.elements import (
     _EPS,
@@ -213,6 +214,7 @@ def variational_gradient_vectors(
     mean_field_updates: bool = False,
     parent_precision: Optional[jnp.ndarray] = None,
     coupling_moments: str = "taylor",
+    child_kind: str = "volatile",
 ) -> tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray, jnp.ndarray]:
     r"""Return the four vectors of one sample's variational gradient.
 
@@ -246,22 +248,49 @@ def variational_gradient_vectors(
     matrix = weights[:, :n_parents]
     if parent_precision is None:
         parent_precision = parent_state.precision
-    variance = 1.0 / jnp.maximum(parent_precision, _EPS)
-    activation, slope, residual = Coupling.from_callable(coupling_fn).linearise(
-        parent_state.mean, variance, coupling_moments
+    # The residuals of the coupling functions are in the variance of the activations. A
+    # binary or categorical child never counts them in its precision.
+    gaussian_child = _integrates_other_parents(
+        child_kind, feedforward_uncertainty=True, predict_precision=True
     )
-    parent_variance = slope**2 * variance + residual
-    prediction = jnp.matmul(matrix, activation)
-    if parent_has_constant:
-        prediction = prediction + weights[:, -1]
-    # The residuals of the coupling functions are in the variance of the activations.
-    child_state = _child_given_activations(
-        child_state, parent_state, weights, coupling_fn, coupling_moments
-    )
+    if gaussian_child:
+        child_state = _child_given_activations(
+            child_state, parent_state, weights, coupling_fn, coupling_moments
+        )
     conditional = child_state.conditional_expected_precision
     shrink = relaxed_effective_precision(
         child_state, child_is_input_layer, mean_field_updates
     )
+    coupling = Coupling.from_callable(coupling_fn)
+    if coupling_moments == "exact":
+        # The predicted variance of the activations, zero for clamped parents, then
+        # their posterior given the child.
+        variance = jnp.where(
+            jnp.isinf(parent_precision), 0.0, 1.0 / parent_state.expected_precision
+        )
+        activation, slope, residual = coupling.linearise(
+            parent_state.expected_mean, variance, coupling_moments
+        )
+        spread = slope**2 * variance + residual
+        effective, gain = relaxed_edge_factors(
+            conditional,
+            child_state.expected_precision,
+            child_state.precision,
+            matrix**2 * spread if gaussian_child else jnp.zeros_like(matrix),
+            child_is_input_layer,
+        )
+        message = jnp.matmul(child_state.value_prediction_error, matrix * gain)
+        activation += (
+            spread * message / (1.0 + spread * jnp.sum(matrix**2 * effective, axis=0))
+        )
+        parent_variance = spread / (1.0 + spread * jnp.matmul(shrink, matrix**2))
+    else:
+        variance = 1.0 / jnp.maximum(parent_precision, _EPS)
+        activation, slope, _ = coupling.linearise(parent_state.mean, variance)
+        parent_variance = slope**2 * variance
+    prediction = jnp.matmul(matrix, activation)
+    if parent_has_constant:
+        prediction = prediction + weights[:, -1]
     if child_is_input_layer or mean_field_updates:
         # The noise is the difference of the posterior means: the observations are
         # known exactly, and the mean-field posterior has no covariance between
@@ -305,6 +334,7 @@ def vectorised_variational_gradient(
     mean_field_updates: bool = False,
     parent_precision: Optional[jnp.ndarray] = None,
     coupling_moments: str = "taylor",
+    child_kind: str = "volatile",
 ) -> jnp.ndarray:
     r"""Descent gradient of one weight matrix under the posterior of the beliefs.
 
@@ -323,14 +353,24 @@ def vectorised_variational_gradient(
     with the units of the parent layer independent of each other, :math:`\rho_a` the
     posterior mean of the child's noise :math:`x_a - \sum_b W_{ab}\, g(x_b) - c_a`,
     and :math:`\bar{g}_b = \mathbb{E}[g(x_b)]` and :math:`v_b =
-    \mathrm{Var}[g(x_b)]` the mean and the variance of the coupled activation of
-    parent :math:`b`. Both are those of the linear function that replaces :math:`g`
-    under the posterior belief :math:`\mathcal{N}(\mu_b, 1/\pi_b)` of the parent
-    (:meth:`pyhgf.coupling.Coupling.linearise`), with slope :math:`A_b` and residual
-    variance :math:`R_b`: :math:`\bar{g}_b` is its value at the posterior mean and
-    :math:`v_b = A_b^2 / \pi_b + R_b`. With ``coupling_moments="taylor"`` this is
-    :math:`\bar{g}_b = g(\mu_b)` and :math:`v_b = g'(\mu_b)^2 / \pi_b`; with
-    ``"exact"``, they are the moments of :math:`g(x_b)` under the posterior belief.
+    \mathrm{Var}[g(x_b)]` the posterior mean and variance of the coupled activation of
+    parent :math:`b`. With ``coupling_moments="taylor"`` this is
+    :math:`\bar{g}_b = g(\mu_b)` and :math:`v_b = g'(\mu_b)^2 / \pi_b`. With
+    ``"exact"``, the sweeps read the activation as a linear function of the parent plus a
+    residual (:meth:`pyhgf.coupling.Coupling.linearise`), of predicted mean :math:`c_b`
+    and predicted variance :math:`C_b = A_b^2 / \hat{\pi}_b + R_b`. The observations
+    inform the residual as well as the parent, so the activation has its own posterior,
+
+    .. math::
+
+        \bar{g}_b = c_b + \frac{C_b \sum_a W_{ab}\, g_{a|b}\, \delta_a}
+            {1 + C_b \sum_a W_{ab}^2\, \pi^{\mathrm{eff}}_{a|b}}, \qquad
+        v_b = \frac{C_b}{1 + C_b \sum_a W_{ab}^2\, s_a},
+
+    with the factors of :func:`pyhgf.math.relaxed_edge_factors` for the edge variances
+    :math:`W_{ab}^2 C_b`. The moments of :math:`g` under the posterior belief of
+    :math:`x_b` would take :math:`R_b` afresh instead, and the gradient would not be
+    zero on average at the weights that generate the observations.
     :math:`\bar{\pi}_a` is the precision of the child given the activations
     :math:`g(x_b)`, whose residuals :math:`v_b` counts: with ``"exact"``, the variance
     that the residuals under the predicted beliefs add to the conditional variance of
@@ -419,10 +459,14 @@ def vectorised_variational_gradient(
         :func:`factorised_posterior_precisions` returns it. ``None`` (default) reads
         the posterior precision of ``parent_state``.
     coupling_moments :
-        ``"taylor"`` (default) or ``"exact"``: the linear function that replaces the
-        coupling function under the posterior belief of each parent. The learning
-        sweep passes the moments that the update sweep read
+        ``"taylor"`` (default) or ``"exact"``: how the coupling function is replaced by
+        a linear function. The learning sweep passes the moments that the update sweep
+        read
         (:func:`~pyhgf.updates.vectorised.elements._volatile_coupling_moments`).
+    child_kind :
+        The kind of the child layer, read with ``coupling_moments="exact"``. The
+        precisions of a ``"binary"`` or ``"categorical"`` child hold neither the variance
+        of its parents nor their residuals.
 
     Returns
     -------
@@ -441,6 +485,7 @@ def vectorised_variational_gradient(
         mean_field_updates=mean_field_updates,
         parent_precision=parent_precision,
         coupling_moments=coupling_moments,
+        child_kind=child_kind,
     )
     ascent = residual[:, None] * activation[None, :] - weights * (
         shrink[:, None] * variance[None, :]

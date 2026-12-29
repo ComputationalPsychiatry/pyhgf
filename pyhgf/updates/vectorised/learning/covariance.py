@@ -81,10 +81,8 @@ def covariance_weight_vectors(
 
     **At the posterior beliefs.** The value parents carry the belief that the update
     sweep left, of mean :math:`\mu_b` and covariance :math:`\Sigma_b`. With
-    :math:`\bar{g}` the mean of their coupled activations and
-    :math:`V_b = A_b \Sigma_b A_b + R_b` its covariance, from the linear function that
-    replaces the coupling function under this belief, the expected energy of the sample
-    has the derivatives
+    :math:`\bar{g}` the posterior mean of their coupled activations and :math:`V_b` its
+    covariance, the expected energy of the sample has the derivatives
 
     .. math::
 
@@ -99,6 +97,30 @@ def covariance_weight_vectors(
     gradient of the logarithm of the density of the observations given the predictors,
     through the predicted mean and the predicted covariance. The input layer is clamped
     to the predictors, so its activations have no covariance.
+
+    With ``coupling_moments="taylor"``, the coupling function is expanded at the
+    posterior mean: :math:`\bar{g} = g(\mu_b)` and :math:`V_b = A_b \Sigma_b A_b`, with
+    :math:`A_b` the diagonal matrix of :math:`g'(\mu_b)`. With
+    ``coupling_moments="exact"``, the activations are the linear function of
+    :math:`x_b` that the sweeps read, together with its residual :math:`e_b`
+    (:mod:`pyhgf.updates.vectorised.volatile.covariance`). The observations inform both,
+    so the activations have the predicted covariance :math:`C_b = A_b \hat{\Sigma}_b A_b
+    + R_b` and the posterior
+
+    .. math::
+
+        V_b = \big( C_b^{-1} + W^\top M_a W \big)^{-1}, \qquad
+        \bar{g} = \hat{h} + V_b W^\top B'^\top_a z'_a.
+
+    The derivative for :math:`W` is then the gradient of the logarithm of the density of
+    the observations given the predictors under the linear functions of the sweeps, held
+    fixed. Its mean is zero at the weights that generate the observations in a network
+    with one hidden layer, where the predicted mean and covariance of the observations
+    are exact. The moments of :math:`g` under the posterior belief of :math:`x_b` alone
+    would take :math:`R_b` afresh, as if the observations had not informed the residual.
+    With the QR decomposition :math:`Q_1 T = B'_a W P`, stacked on the identity, for
+    :math:`P = [A_b \hat{L}_b \;\; R_b^{1/2}]`, the square root of :math:`V_b` is
+    :math:`P T^{-1}` and :math:`\bar{g} = \hat{h} + P T^{-1} Q_1^\top z'_a`.
 
     Non-finite entries are set to zero.
 
@@ -155,6 +177,24 @@ def covariance_weight_vectors(
                     state.mean, jnp.zeros_like(state.mean), coupling_moments
                 )
                 covariance = jnp.zeros((n_parents, n_parents), activation.dtype)
+            elif coupling_moments == "exact":
+                # The posterior of the activations, from their predicted covariance and
+                # the evidence about the prediction of the layer below.
+                predicted_root = jnp.hstack([
+                    slope[:, None] * state.expected_covariance_root,
+                    jnp.diag(jnp.sqrt(residual)),
+                ])
+                crossing = evidence_root @ (matrix @ predicted_root)
+                n_rows, n_columns = crossing.shape
+                identity = jnp.eye(n_columns, dtype=crossing.dtype)
+                q, triangular = jnp.linalg.qr(jnp.vstack([crossing, identity]))
+                activation_root = solve_triangular(
+                    triangular, predicted_root.T, trans="T"
+                ).T
+                activation = predicted + activation_root @ (
+                    q[:n_rows].T @ information_root
+                )
+                covariance = activation_root @ activation_root.T
             else:
                 # Square root of the posterior covariance, as in the posterior update.
                 factor = state.expected_covariance_root
@@ -163,11 +203,11 @@ def covariance_weight_vectors(
                     jnp.vstack([received[0] @ factor, identity]), mode="r"
                 )
                 posterior_root = solve_triangular(triangular, factor.T, trans="T").T
-                activation, slope, residual = coupling.linearise(
+                activation, slope, _ = coupling.linearise(
                     state.mean, jnp.sum(posterior_root**2, axis=1), coupling_moments
                 )
                 activation_root = slope[:, None] * posterior_root
-                covariance = activation_root @ activation_root.T + jnp.diag(residual)
+                covariance = activation_root @ activation_root.T
             shift = matrix @ (activation - predicted)
             error = evidence_root.T @ (information_root - evidence_root @ shift)
             vectors = (error, evidence_root, activation, covariance)

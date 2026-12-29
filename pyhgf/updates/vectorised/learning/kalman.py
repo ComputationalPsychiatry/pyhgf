@@ -277,10 +277,11 @@ def resolve_kalman_settings(learning_kwargs: Optional[dict] = None) -> KalmanSet
     which holds the conditional predicted precision :math:`\bar{\pi}_a` where
     :math:`\hat{s}_a` holds the marginal one. With the exact coupling moments,
     :math:`\bar{\pi}_a` leaves out the residuals of the coupling functions, which
-    :math:`v` counts. With :math:`\bar{g}` the coupled
-    activations of the parents under their posterior beliefs, one for the constant
-    input, and :math:`v` their variances, zero for the constant input, the expected
-    energy of one sample is
+    :math:`v` counts. With :math:`\bar{g}` the posterior means of the coupled
+    activations of the parents, one for the constant input, and :math:`v` their
+    variances, zero for the constant input
+    (:func:`~pyhgf.updates.vectorised.learning.variational.vectorised_variational_gradient`),
+    the expected energy of one sample is
 
     .. math::
 

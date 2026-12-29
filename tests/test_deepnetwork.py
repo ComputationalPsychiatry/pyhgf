@@ -3245,7 +3245,9 @@ def test_layer_covariance_weight_belief_matches_the_matrix_equations(
     The reference is formed with dense matrices, in double precision. The variance
     :math:`V_a = \sum_b \mathrm{E}[g(x_b)^2] / \pi_{W_{ab}}` of the incoming weights
     adds to the conditional variance of every unit. What a sample says about the
-    weights counts it, and the precision that a layer carries leaves it out.
+    weights counts it, and the precision that a layer carries leaves it out. With the
+    exact moments, the activations of a hidden layer have the posterior of the linear
+    function of its units and its residual, read jointly.
     """
     rng = np.random.default_rng(5)
     sizes = (3, 4, 4, 2)
@@ -3326,7 +3328,8 @@ def test_layer_covariance_weight_belief_matches_the_matrix_equations(
         for k in range(1, 4):
             w, identity = weights[k][:, :-1], np.eye(sizes[k])
             relaxed, sent = evidence, information
-            spread = w @ (slopes[k] @ covariances[k] @ slopes[k] + residuals[k]) @ w.T
+            predicted = slopes[k] @ covariances[k] @ slopes[k] + residuals[k]
+            spread = w @ predicted @ w.T
             # The evidence has the rank of the outputs at most, so it is not inverted.
             precision = relaxed @ np.linalg.inv(np.eye(len(w)) + spread @ relaxed)
             e, root, h = read["predicted"][k]
@@ -3350,8 +3353,12 @@ def test_layer_covariance_weight_belief_matches_the_matrix_equations(
                 )
             else:
                 posterior, posterior_mean = np.zeros((2, 2)), x
-            activation, slope, residual = linearise(posterior_mean, np.diag(posterior))
-            spread = slope[:, None] * posterior * slope + np.diag(residual)
+            if coupling_moments == "exact" and k < 3:
+                spread = np.linalg.inv(np.linalg.inv(predicted) + w.T @ relaxed @ w)
+                activation = values[k] + spread @ w.T @ sent
+            else:
+                activation, slope, _ = linearise(posterior_mean, np.diag(posterior))
+                spread = slope[:, None] * posterior * slope
             u, root, g, covariance = read["posterior"][k]
             np.testing.assert_allclose(root.T @ root, relaxed, rtol=1e-7, atol=1e-9)
             np.testing.assert_allclose(g, np.append(activation, 1.0), rtol=1e-7)
@@ -4152,11 +4159,13 @@ def test_kronecker_update_reads_full_increments_from_their_square_roots():
 def test_kronecker_learning_reads_the_coupling_moments_of_the_sweeps(coupling_moments):
     r"""The increments and the variational gradient linearise as the sweeps do.
 
-    The activations and the variances that the Kronecker-factored weight belief and
-    the variational gradient read are those of the linear function that replaces the
-    coupling function under the posterior belief of each parent: with the exact
-    coupling moments, :math:`\mathbb{E}[g(x_b)]` and :math:`\mathrm{Var}[g(x_b)]`,
-    which differ from the first-order expansion at the posterior mean.
+    The Kronecker-factored weight belief and the variational gradient read the same
+    means and variances of the activations. With the first-order expansion, these are
+    :math:`g(\mu_b)` and :math:`g'(\mu_b)^2 / \pi_b`. With the exact coupling moments,
+    they are the posterior of the linear function of the parent and its residual, whose
+    predicted variance is :math:`C_b = A_b^2 / \hat{\pi}_b + R_b`: the reference
+    conditions each output on one activation at a time for the mean, and on both for
+    the variance.
     """
     from pyhgf.coupling import Coupling
     from pyhgf.updates.vectorised.learning import (
@@ -4183,16 +4192,35 @@ def test_kronecker_learning_reads_the_coupling_moments_of_the_sweeps(coupling_mo
         observed, hidden = swept.layers[0], swept.layers[1]
 
         precision = factorised_posterior_precisions(swept)[1]
-        value, slope, residual = Coupling.from_callable(jax.nn.leaky_relu).linearise(
-            hidden.state.mean, 1.0 / precision, coupling_moments
-        )
-        variance = slope**2 / precision + residual
-        taylor = jax.nn.leaky_relu(hidden.state.mean)
+        coupling = Coupling.from_callable(jax.nn.leaky_relu)
+        taylor = np.asarray(coupling(hidden.state.mean))
         if coupling_moments == "exact":
+            expected, slope, residual = (
+                np.asarray(moment)
+                for moment in coupling.linearise(
+                    hidden.state.expected_mean,
+                    1.0 / hidden.state.expected_precision,
+                    "exact",
+                )
+            )
+            assert np.all(residual > 0)
+            matrix = np.asarray(hidden.weights_mean)[:, :-1]
+            predicted = slope**2 / np.asarray(hidden.state.expected_precision)
+            predicted = predicted + residual
+            error = np.asarray(y - observed.state.expected_mean)
+            noise = 1.0 / np.asarray(observed.state.precision)
+            value, variance = np.zeros(3), np.zeros(3)
+            for b in range(3):
+                others = np.delete(matrix**2 * predicted, b, axis=1).sum(axis=1)
+                column = matrix[:, b]
+                given_one = 1 / predicted[b] + np.sum(column**2 / (noise + others))
+                shift = np.sum(column * error / (noise + others)) / given_one
+                value[b] = expected[b] + shift
+                variance[b] = 1.0 / (1 / predicted[b] + np.sum(column**2 / noise))
             assert not np.allclose(value, taylor, rtol=1e-3)
-            assert np.all(np.asarray(residual) > 0)
         else:
-            np.testing.assert_allclose(value, taylor, rtol=1e-12)
+            value = taylor
+            variance = np.asarray(coupling.df(hidden.state.mean)) ** 2 / precision
 
         _, _, activation, spread = kronecker_increment_vectors(swept)[1]
         np.testing.assert_allclose(activation, np.append(value, 1.0), rtol=1e-10)
@@ -4229,6 +4257,163 @@ def test_kronecker_learning_reads_the_coupling_moments_of_the_sweeps(coupling_mo
         )
     finally:
         jax.config.update("jax_enable_x64", False)
+
+
+@pytest.mark.parametrize("coupling_fn", ["relu", "leaky_relu", "tanh"])
+@pytest.mark.parametrize("width, layer_covariance", [(4, True), (1, True), (1, False)])
+def test_exact_variational_gradient_has_no_bias_at_the_generating_weights(
+    width, layer_covariance, coupling_fn
+):
+    r"""The gradient is zero on average over the observations that the network predicts.
+
+    With one hidden layer and exact coupling moments, the predicted mean and covariance
+    of the observations are those of the generative model. The gradient is quadratic in
+    the observations, so its mean depends on these two moments only, and the average
+    over the points :math:`\hat{\mu} \pm \sqrt{n} L_i`, with :math:`L L^\top` the
+    predicted covariance, is exact.
+    """
+    n, rng = 5, np.random.default_rng(7)
+    with enable_x64(True):
+        net = DeepNetwork(
+            coupling_fn=coupling_fn,
+            feedforward_uncertainty=True,
+            layer_covariance=layer_covariance,
+            coupling_moments="exact",
+        )
+        net.add_layer(size=n, precision=10.0, volatility_parent=False)
+        variances = rng.uniform(0.3, 1.5, size=width)
+        net.add_layer(size=width, precision=1.0 / variances, volatility_parent=False)
+        net.add_layer(
+            size=2, precision=1e14, coupling_fn="identity", volatility_parent=False
+        )
+        bottom, hidden, top = net.state.layers
+        weights = jnp.asarray(rng.normal(size=(n, width + 1)))
+        hidden = dataclasses.replace(hidden, weights_mean=weights)
+        weights = jnp.asarray(rng.normal(size=(width, 3)))
+        top = dataclasses.replace(top, weights_mean=weights)
+        state = dataclasses.replace(net.state, layers=(bottom, hidden, top))
+        x = jnp.array([0.3, -0.8])
+        predicted = prediction_sweep(state, x)
+        hidden = predicted.layers[1]
+        _, variance, _ = hidden.coupling_fn.moments(
+            hidden.state.expected_mean, 1.0 / hidden.state.expected_precision
+        )
+        matrix = hidden.weights_mean[:, :-1]
+        covariance = (matrix * variance) @ matrix.T + 0.1 * jnp.eye(n)
+        steps = np.sqrt(n) * np.linalg.cholesky(np.asarray(covariance)).T
+        gradients = []
+        for step in np.concatenate([steps, -steps]):
+            y = predicted.layers[0].state.expected_mean + step
+            swept = update_sweep(predicted, y)
+            if layer_covariance:
+                u, g, root, projected = covariance_variational_vectors(swept)[1]
+                gradients.append(jnp.outer(u, g) - root.T @ projected)
+            else:
+                gradients.append(_variational_gradients(swept)[1])
+        gradients = np.asarray(gradients)
+    assert np.abs(gradients).max() > 0.1
+    np.testing.assert_allclose(gradients.mean(axis=0), 0.0, atol=1e-8)
+
+
+def test_exact_variational_gradient_is_that_of_the_linearised_log_density():
+    r"""At any depth, the gradient differentiates the log density of the sweeps.
+
+    The reference is the log density of the observations given the predictors when every
+    coupling function is replaced by the linear function and the residual that the
+    prediction sweep read. These are held fixed, and the density is differentiated for
+    every weight matrix through its mean and its covariance.
+    """
+    sizes, rng = (3, 4, 5, 4, 2), np.random.default_rng(7)
+    with enable_x64(True):
+        net = DeepNetwork(
+            coupling_fn="tanh",
+            feedforward_uncertainty=True,
+            layer_covariance=True,
+            coupling_moments="exact",
+        )
+        for size in sizes[:-1]:
+            precision = 1.0 / rng.uniform(0.3, 1.5, size=size)
+            net.add_layer(size=size, precision=precision, volatility_parent=False)
+        net.add_layer(
+            size=2, precision=1e14, coupling_fn="identity", volatility_parent=False
+        )
+        layers = list(net.state.layers)
+        for k in range(1, len(sizes)):
+            weights = jnp.asarray(rng.normal(size=(sizes[k - 1], sizes[k] + 1)))
+            layers[k] = dataclasses.replace(layers[k], weights_mean=weights)
+        state = dataclasses.replace(net.state, layers=tuple(layers))
+        x, y = jnp.array([0.3, -0.8]), jnp.array([0.9, -0.4, 1.3])
+        swept = update_sweep(prediction_sweep(state, x), y)
+        linear = [
+            layer.coupling_fn.linearise(
+                layer.state.expected_mean, 1.0 / layer.state.expected_precision, "exact"
+            )
+            for layer in swept.layers[1:]
+        ]
+        centres = [layer.state.expected_mean for layer in swept.layers[1:]]
+        noises = [1.0 / layer.state.precision for layer in state.layers]
+
+        def log_density(matrices):
+            mean, covariance = x, jnp.zeros((2, 2))
+            for k in range(len(sizes) - 2, -1, -1):
+                value, slope, residual = linear[k]
+                matrix = matrices[k][:, :-1]
+                activation = value + slope * (mean - centres[k])
+                spread = slope[:, None] * covariance * slope
+                if k < len(sizes) - 2:
+                    spread = spread + jnp.diag(residual)
+                mean = matrix @ activation + matrices[k][:, -1]
+                covariance = matrix @ spread @ matrix.T + jnp.diag(noises[k])
+            error = y - mean
+            return -0.5 * (
+                error @ jnp.linalg.solve(covariance, error)
+                + jnp.linalg.slogdet(covariance)[1]
+            )
+
+        reference = jax.grad(log_density)([l.weights_mean for l in state.layers[1:]])
+        vectors = covariance_variational_vectors(swept)[1:]
+        for (u, g, root, projected), expected in zip(vectors, reference, strict=True):
+            np.testing.assert_allclose(
+                np.asarray(jnp.outer(u, g) - root.T @ projected),
+                np.asarray(expected),
+                rtol=1e-6,
+                atol=1e-7,
+            )
+
+
+@pytest.mark.parametrize("kind", ["binary", "categorical"])
+def test_exact_activations_below_a_binary_or_categorical_layer(kind):
+    r"""The posterior activations take the precisions that the update sweep takes.
+
+    The predicted precision of a binary or categorical child holds neither the variance
+    of its parents nor the residuals of their coupling functions, and the sweep treats
+    the other parents as known.
+    """
+    with enable_x64(True):
+        net = DeepNetwork(
+            coupling_fn="leaky_relu",
+            feedforward_uncertainty=True,
+            coupling_moments="exact",
+        )
+        net.add_layer(size=3, kind=kind)
+        net.add_layer(size=4, volatility_parent=False)
+        net.add_layer(size=2, volatility_parent=False)
+        net = net.weight_initialisation("he", key=jax.random.key(2))
+        x, y = jnp.array([0.4, -0.7]), jnp.array([0.0, 1.0, 0.0])
+        swept = update_sweep(prediction_sweep(net.state, x), y)
+        child, parent = swept.layers[0].state, swept.layers[1]
+        _, _, activation, variance = kronecker_increment_vectors(swept)[1]
+        value, slope, residual = parent.coupling_fn.linearise(
+            parent.state.expected_mean, 1.0 / parent.state.expected_precision, "exact"
+        )
+        predicted = slope**2 / parent.state.expected_precision + residual
+        matrix = parent.weights_mean[:, :-1]
+        precision = 1.0 / predicted + child.expected_precision @ matrix**2
+        message = matrix.T @ (child.expected_precision * child.value_prediction_error)
+        np.testing.assert_allclose(variance[:-1], 1.0 / precision, rtol=1e-9)
+        np.testing.assert_allclose(
+            activation[:-1], value + message / precision, rtol=1e-9
+        )
 
 
 @pytest.mark.parametrize("weight_belief", [False, True])

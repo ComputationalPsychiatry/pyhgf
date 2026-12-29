@@ -361,6 +361,11 @@ class DeepNetwork:
             :func:`pyhgf.updates.vectorised.learning.learning_weights_vectorised`).
             ``learning_kind="synaptic_uncertainty"`` and ``learning_kind="kalman"``
             read the activation of the prediction under both settings.
+            ``learning_kind="kronecker"``, and ``"kalman"`` with
+            ``beliefs="posterior"``, read the posterior mean and variance of the
+            activation, which ``"exact"`` takes from the same linearisation as the
+            prediction (see
+            :func:`pyhgf.updates.vectorised.learning.vectorised_variational_gradient`).
             The identity coupling keeps the weight update of ``"taylor"``, so a
             linear network learns the same weights under both settings. The
             predicted means then depend on the predicted precisions, and so on the

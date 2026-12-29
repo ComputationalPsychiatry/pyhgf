@@ -19,11 +19,9 @@ import jax
 import jax.numpy as jnp
 import jax.scipy.linalg
 
-from pyhgf.coupling import Coupling
 from pyhgf.typing.vectorised import LayerStack, VectorisedNetwork
 from pyhgf.updates.vectorised.elements import (
     _EPS,
-    _child_given_activations,
     _child_view,
     _map_stack_slices,
     _volatile_coupling_moments,
@@ -33,7 +31,7 @@ from pyhgf.updates.vectorised.learning.covariance import covariance_weight_vecto
 from pyhgf.updates.vectorised.learning.variational import (
     VARIATIONAL_KIND,
     factorised_posterior_precisions,
-    relaxed_effective_precision,
+    variational_gradient_vectors,
 )
 
 #: The learning kind of the Kronecker-factored weight belief
@@ -637,16 +635,14 @@ def kronecker_increment_vectors(
     - a clamped binary child contributes :math:`\hat{p}(1 - \hat{p})` and ``p`` is
       ``None``.
 
-    :math:`h` and :math:`v` are the mean and the variance of the coupled activation
-    of each parent, with :math:`g` replaced by a linear function under the posterior
-    belief :math:`\mathcal{N}(\mu_b, 1/\pi_b)` of the parent
-    (:meth:`pyhgf.coupling.Coupling.linearise`), of slope :math:`A_b` and residual
-    variance :math:`R_b`: :math:`h` is its value at the posterior mean and :math:`v =
-    A_b^2 / \pi_b + R_b`. With the first-order expansion this is :math:`h = g(\mu_b)`
-    and :math:`v = g'(\mu_b)^2 / \pi_b`; with the exact coupling moments (see
-    :func:`~pyhgf.updates.vectorised.elements._volatile_coupling_moments`), :math:`h
-    = \mathbb{E}[g(x_b)]` and :math:`v = \mathrm{Var}[g(x_b)]`, so that the
-    increments read the linearisation that the sweeps used. Both are padded with the
+    :math:`h` and :math:`v` are the posterior mean and variance of the coupled
+    activation of each parent, as the variational gradient reads them
+    (:func:`~pyhgf.updates.vectorised.learning.variational.vectorised_variational_gradient`).
+    With the first-order expansion this is :math:`h = g(\mu_b)` and :math:`v =
+    g'(\mu_b)^2 / \pi_b`; with the exact coupling moments (see
+    :func:`~pyhgf.updates.vectorised.elements._volatile_coupling_moments`), they are
+    those of the linear function that replaces :math:`g` in the sweeps, together with
+    its residual. Both are padded with the
     constant input (variance zero) when the weights carry a bias. :math:`\pi_b` is
     the precision of the parent under a belief that factorises over the units of its
     layer
@@ -706,7 +702,7 @@ def kronecker_increment_vectors(
     coupling_moments = _volatile_coupling_moments(network)
 
     def finite(a):
-        return None if a is None else jnp.where(jnp.isfinite(a), a, 0.0)
+        return jnp.where(jnp.isfinite(a), a, 0.0)
 
     vectors: list = [None]
     for i in range(1, len(elements)):
@@ -732,33 +728,25 @@ def kronecker_increment_vectors(
             # The vectors of one weight matrix: ``parent_state``, ``weights`` and
             # ``precision`` are those of one layer, the element ``parent`` gives what
             # its layers share.
+            _, h, d, v = variational_gradient_vectors(
+                parent_state=parent_state,
+                child_state=child_state,
+                weights=weights,
+                coupling_fn=parent.coupling_fn,
+                parent_has_constant=parent.add_constant_input,
+                child_is_input_layer=child_is_input_layer,
+                mean_field_updates=network.mean_field_updates,
+                parent_precision=precision,
+                coupling_moments=coupling_moments,
+                child_kind=child_kind,
+            )
+            p = jnp.zeros_like(d) if zero_p else None
             if child_kind == "categorical":
-                d = p = child_state.expected_mean
+                d = p = finite(child_state.expected_mean)
             elif child_kind == "binary":
                 prob = child_state.expected_mean
-                d, p = prob * (1.0 - prob), None
-            else:
-                d = relaxed_effective_precision(
-                    _child_given_activations(
-                        child_state,
-                        parent_state,
-                        weights,
-                        parent.coupling_fn,
-                        coupling_moments,
-                    ),
-                    child_is_input_layer,
-                    network.mean_field_updates,
-                )
-                p = jnp.zeros_like(d) if zero_p else None
-            variance = 1.0 / jnp.maximum(precision, _EPS)
-            h, slope, residual = Coupling.from_callable(parent.coupling_fn).linearise(
-                parent_state.mean, variance, coupling_moments
-            )
-            v = slope**2 * variance + residual
-            if parent.add_constant_input:
-                h = jnp.append(h, 1.0)
-                v = jnp.append(v, 0.0)
-            return finite(d), finite(p), finite(h), finite(v)
+                d = finite(prob * (1.0 - prob))
+            return d, p, h, v
 
         if isinstance(parent, LayerStack):
             vectors.append(
