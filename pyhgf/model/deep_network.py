@@ -325,16 +325,19 @@ class DeepNetwork:
             updates (:meth:`batch_update`) read the same error messages. The weight
             beliefs (``"synaptic_uncertainty"``, ``"kronecker"`` and ``"kalman"``) also
             read the evidence matrices and the covariances of the layers (see
-            :mod:`pyhgf.updates.vectorised.learning.covariance`). Each sample costs two
-            QR decompositions and one singular value decomposition per hidden layer, of
-            matrices the size of the layer, and learning a weight belief forms the
-            messages of the update a second time. With
-            ``coupling_moments="exact"``, the first QR decomposition is of a matrix with
-            one more row per unit of the layer above, and each layer adds one of a matrix
+            :mod:`pyhgf.updates.vectorised.learning.covariance`). Each sample costs, per
+            hidden layer, one QR decomposition of a matrix the size of the layer in the
+            prediction, and two singular value decompositions of matrices with one row
+            per observed unit at most in the update: the evidence that reaches a layer
+            has that rank at most, so the update of a layer of :math:`n` units costs
+            :math:`O(n^2 r)` operations for :math:`r` observed units. Learning a weight
+            belief forms the messages of the update a second time. With
+            ``coupling_moments="exact"``, the QR decomposition is of a matrix with one
+            more row per unit of the layer above, and each layer adds one of a matrix
             with one column per observed unit at most; the predicted means depend on the
-            predicted covariances, so :meth:`predict` runs the first one too. Within a
-            sample, each hidden layer stores the square root of its predicted covariance,
-            a matrix the size of the layer.
+            predicted covariances, so :meth:`predict` runs the QR decomposition too.
+            Within a sample, each hidden layer stores the square root of its predicted
+            covariance, a matrix the size of the layer.
         coupling_moments :
             How the relaxed updates take the uncertainty of a value parent :math:`b`
             through a non-linear coupling function :math:`g`. With ``"taylor"``

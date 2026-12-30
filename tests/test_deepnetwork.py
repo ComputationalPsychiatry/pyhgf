@@ -27,6 +27,7 @@ from pyhgf.updates.vectorised.learning import (
     synaptic_uncertainty_vectors,
     vectorised_backprop_gradient,
 )
+from pyhgf.updates.vectorised.volatile.covariance import posterior_factor
 from pyhgf.updates.vectorised.volatile.posterior import (
     vectorised_posterior_update_precision_value_level,
 )
@@ -2396,6 +2397,39 @@ def test_layer_covariance_is_exact_under_precise_observations(n_outputs):
         )
 
 
+@pytest.mark.parametrize("n_rows, n_columns", [(2, 5), (7, 5), (2, 3), (3, 9)])
+def test_posterior_factor_is_the_gaussian_posterior(n_rows, n_columns):
+    """The square root and the gain give the Gaussian posterior of five nodes.
+
+    The square root of the prediction has fewer, as many or more columns than the nodes,
+    and the evidence fewer or more rows. In single precision, the posterior variance of
+    a node that the evidence determines about a million times better than the prediction
+    keeps a relative error below 2e-6, which a square root formed as the predicted one
+    minus a correction exceeds.
+    """
+    rng = np.random.default_rng(n_rows * 10 + n_columns)
+    n = 5
+    prior_root = rng.normal(size=(n, n_columns))
+    evidence_root = rng.normal(size=(n_rows, n))
+    evidence_root[0] = 0.0
+    evidence_root[0, 0] = 1e3 / np.linalg.norm(prior_root[0])
+    prior_root = prior_root.astype(np.float32).astype(np.float64)
+    evidence_root = evidence_root.astype(np.float32).astype(np.float64)
+    predicted = prior_root @ prior_root.T
+    crossing = evidence_root @ predicted
+    covariance = predicted - crossing.T @ np.linalg.solve(
+        np.eye(n_rows) + crossing @ evidence_root.T, crossing
+    )
+    root, gain = posterior_factor(
+        jnp.asarray(prior_root, jnp.float32), jnp.asarray(evidence_root, jnp.float32)
+    )
+    assert root.shape == (n, n_columns + n_rows)
+    variance = np.sum(np.asarray(root, np.float64) ** 2, axis=1)
+    assert np.diag(predicted)[0] / covariance[0, 0] > 5e5
+    np.testing.assert_allclose(variance, np.diag(covariance), rtol=2e-6)
+    np.testing.assert_allclose(gain, covariance @ evidence_root.T, rtol=1e-4, atol=1e-6)
+
+
 def test_layer_covariance_carries_the_precision_given_the_parents():
     """Every hidden layer carries its posterior precision given its value parents.
 
@@ -3098,8 +3132,9 @@ def test_layer_covariance_batch_of_one_is_the_online_step(
 def test_layer_covariance_kronecker_forms_the_messages_once(gradient):
     """The gradient and the factors of the Kronecker belief share one message pass.
 
-    Each message takes one singular value decomposition per hidden layer: one in the
-    learning step, and one more in the update sweep that a batch step also runs.
+    A pass takes two singular value decompositions per hidden layer, one for its
+    posterior and one for the message it sends: one pass in the learning step, and one
+    more in the update sweep that a batch step also runs.
     """
     net = _deep_covariance_network(False)
     net.install_kronecker_belief()
@@ -3123,12 +3158,12 @@ def test_layer_covariance_kronecker_forms_the_messages_once(gradient):
     learning, _, _ = eqx.filter_make_jaxpr(learn_sweep)(
         swept, None, None, gradient, settings
     )
-    assert decompositions(learning.jaxpr) == n_hidden
+    assert decompositions(learning.jaxpr) == 2 * n_hidden
     if gradient != "backprop":
         batch, _, _ = eqx.filter_make_jaxpr(batch_step)(
             net.state, None, x, y, None, gradient, belief_settings=settings
         )
-        assert decompositions(batch.jaxpr) == 2 * n_hidden
+        assert decompositions(batch.jaxpr) == 4 * n_hidden
 
 
 @pytest.mark.parametrize("n_outputs", [2, 6])

@@ -31,6 +31,7 @@ from pyhgf.updates.vectorised.elements import _volatile_coupling_moments
 from pyhgf.updates.vectorised.volatile.covariance import (
     message_from_child,
     message_to_parent,
+    posterior_factor,
     propagated_root,
 )
 
@@ -118,9 +119,11 @@ def covariance_weight_vectors(
     with one hidden layer, where the predicted mean and covariance of the observations
     are exact. The moments of :math:`g` under the posterior belief of :math:`x_b` alone
     would take :math:`R_b` afresh, as if the observations had not informed the residual.
-    With the QR decomposition :math:`Q_1 T = B'_a W P`, stacked on the identity, for
-    :math:`P = [A_b \hat{L}_b \;\; R_b^{1/2}]`, the square root of :math:`V_b` is
-    :math:`P T^{-1}` and :math:`\bar{g} = \hat{h} + P T^{-1} Q_1^\top z'_a`.
+    :func:`~pyhgf.updates.vectorised.volatile.covariance.posterior_factor`, given the
+    square root :math:`[A_b \hat{L}_b \;\; R_b^{1/2}]` of :math:`C_b` and the square root
+    :math:`B'_a W` of the evidence about the activations, gives the square root of
+    :math:`V_b` and :math:`K_b = V_b W^\top B'^\top_a`, so that
+    :math:`\bar{g} = \hat{h} + K_b z'_a`.
 
     Non-finite entries are set to zero.
 
@@ -184,25 +187,16 @@ def covariance_weight_vectors(
                     slope[:, None] * state.expected_covariance_root,
                     jnp.diag(jnp.sqrt(residual)),
                 ])
-                crossing = evidence_root @ (matrix @ predicted_root)
-                n_rows, n_columns = crossing.shape
-                identity = jnp.eye(n_columns, dtype=crossing.dtype)
-                q, triangular = jnp.linalg.qr(jnp.vstack([crossing, identity]))
-                activation_root = solve_triangular(
-                    triangular, predicted_root.T, trans="T"
-                ).T
-                activation = predicted + activation_root @ (
-                    q[:n_rows].T @ information_root
+                activation_root, gain = posterior_factor(
+                    predicted_root, evidence_root @ matrix
                 )
+                activation = predicted + gain @ information_root
                 covariance = activation_root @ activation_root.T
             else:
                 # Square root of the posterior covariance, as in the posterior update.
-                factor = state.expected_covariance_root
-                identity = jnp.eye(n_parents, dtype=factor.dtype)
-                triangular = jnp.linalg.qr(
-                    jnp.vstack([received[0] @ factor, identity]), mode="r"
+                posterior_root, _ = posterior_factor(
+                    state.expected_covariance_root, received[0]
                 )
-                posterior_root = solve_triangular(triangular, factor.T, trans="T").T
                 activation, slope, _ = coupling.linearise(
                     state.mean, jnp.sum(posterior_root**2, axis=1), coupling_moments
                 )

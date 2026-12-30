@@ -85,7 +85,9 @@ node at most. The ratio of the largest to the smallest singular value of a squar
 is the square root of that of its matrix. The matrices lose the directions with little
 evidence to rounding when the evidence is large against the predicted precision of the
 layer, or when a layer has nodes that the observations do not determine; the square
-roots keep them.
+roots keep them. Since :math:`B_a` has one row per observed node at most, the evidence
+has that rank at most, and the posterior update of a layer of :math:`n` nodes costs
+:math:`O(n^2 r)` operations for :math:`r` rows (:func:`posterior_factor`).
 
 The prediction step of a layer
 (:func:`pyhgf.updates.vectorised.volatile.vectorised_layer_prediction`) stores
@@ -238,6 +240,54 @@ def message_from_child(
     return evidence_root * slope, information_root
 
 
+def posterior_factor(prior_root: Array, evidence_root: Array) -> tuple[Array, Array]:
+    r"""Square root of a Gaussian posterior covariance, from evidence of low rank.
+
+    With :math:`\hat{\Sigma} = P P^\top` and :math:`\Lambda = B^\top B`, the posterior
+    covariance and the matrix that takes the information to the posterior mean are
+
+    .. math::
+
+        \Sigma = \big( \hat{\Sigma}^{-1} + \Lambda \big)^{-1}, \qquad
+        K = \Sigma B^\top = P V \operatorname{diag}\big( s t^2 \big) U^\top,
+
+    with the singular value decomposition :math:`F = B P = U \operatorname{diag}(s)
+    V^\top`, which keeps :math:`\min(r, m)` singular values for :math:`B` of :math:`r`
+    rows and :math:`P` of :math:`m` columns, and :math:`t = (1 + s^2)^{-1/2}`. The
+    information :math:`\nu = B^\top z` moves the mean by :math:`\Sigma \nu = K z`. The
+    square root of :math:`\Sigma` is that of the Joseph form,
+
+    .. math::
+
+        \Sigma = (I - K B)\, \hat{\Sigma}\, (I - K B)^\top + K K^\top
+            = \begin{bmatrix} P - K F & K \end{bmatrix}
+              \begin{bmatrix} P - K F & K \end{bmatrix}^\top,
+
+    the sum of two positive semidefinite terms. The form
+    :math:`\hat{\Sigma} - K B \hat{\Sigma}` gives the same matrix as a difference, whose
+    diagonal loses the variance of a node that the evidence determines to rounding.
+    The cost is :math:`O(n m r)` operations, for :math:`n` nodes.
+
+    Parameters
+    ----------
+    prior_root :
+        :math:`P`, a square root of the predicted covariance, shape ``(n, m)``.
+    evidence_root :
+        :math:`B`, a square root of the evidence, shape ``(r, n)``.
+
+    Returns
+    -------
+    tuple
+        The square root of :math:`\Sigma`, shape ``(n, m + r)``, and :math:`K`, shape
+        ``(n, r)``.
+    """
+    crossing = evidence_root @ prior_root
+    u, s, vt = jnp.linalg.svd(crossing, full_matrices=False)
+    shrink = 1.0 / jnp.hypot(1.0, s)
+    gain = ((prior_root @ vt.T) * (s * shrink**2)) @ u.T
+    return jnp.hstack([prior_root - gain @ crossing, gain]), gain
+
+
 def covariance_posterior_update(
     layer: LayerState,
     weights: Array,
@@ -249,18 +299,17 @@ def covariance_posterior_update(
     r"""Update the value-level posterior of a layer from the message of its child.
 
     With :math:`(B, z)` the square roots that the layer receives
-    (:func:`message_from_child`) and the QR decomposition of :math:`B \hat{L}` stacked
-    on the identity, :math:`Q_1 R = B \hat{L}` and
-    :math:`R^\top R = I + \hat{L}^\top \Lambda \hat{L}`,
+    (:func:`message_from_child`),
 
     .. math::
 
-        \Sigma = (\hat{\Sigma}^{-1} + \Lambda)^{-1} = (\hat{L} R^{-1})
-            (\hat{L} R^{-1})^\top, \qquad
-        \mu - \hat{\mu} = \Sigma \nu = \hat{L} R^{-1} Q_1^\top z.
+        \Sigma = (\hat{\Sigma}^{-1} + \Lambda)^{-1}, \qquad
+        \mu - \hat{\mu} = \Sigma \nu = K z, \qquad K = \Sigma B^\top,
 
-    The posterior precision of a node is one over its entry on the diagonal of
-    :math:`\Sigma`, the sum of the squares of its row of :math:`\hat{L} R^{-1}`.
+    with :math:`K` and the square root of :math:`\Sigma` from :func:`posterior_factor`,
+    given :math:`\hat{L}` and :math:`B`. The posterior precision of a node is one over
+    its entry on the diagonal of :math:`\Sigma`, the sum of the squares of its row of
+    that square root.
 
     Parameters
     ----------
@@ -291,14 +340,10 @@ def covariance_posterior_update(
     )
     factor = layer.expected_covariance_root
     assert factor is not None
-    n_rows, n = evidence_root.shape
-    q, r = jnp.linalg.qr(
-        jnp.vstack([evidence_root @ factor, jnp.eye(n, dtype=factor.dtype)])
-    )
-    root = solve_triangular(r, factor.T, trans="T").T
+    root, gain = posterior_factor(factor, evidence_root)
     layer = dataclasses.replace(
         layer,
-        mean=layer.expected_mean + root @ (q[:n_rows].T @ information_root),
+        mean=layer.expected_mean + gain @ information_root,
         precision=jnp.clip(
             1.0 / jnp.sum(root**2, axis=1),
             layer.expected_precision,
@@ -341,10 +386,10 @@ def message_to_parent(
     of the incoming weights (``residual_variance``), which the next prediction adds
     afresh. The precision that the layer carries is then the one given the weights as
     well, one over the diagonal of :math:`(\bar{P}'_a + \Lambda_a)^{-1}` with
-    :math:`\bar{P}'^{-1}_a = \bar{P}_a^{-1} - \operatorname{diag}(V^{\alpha}_a)`, from a
-    QR decomposition of :math:`B_a \bar{P}'^{-1/2}_a` stacked on the identity. The
-    message keeps :math:`\bar{P}_a`, since the weights that take it to the layer above
-    are uncertain.
+    :math:`\bar{P}'^{-1}_a = \bar{P}_a^{-1} - \operatorname{diag}(V^{\alpha}_a)`, from the
+    square root that :func:`posterior_factor` gives for :math:`\bar{P}'^{-1/2}_a` and
+    :math:`B_a`. The message keeps :math:`\bar{P}_a`, since the weights that take it to
+    the layer above are uncertain.
 
     Parameters
     ----------
@@ -381,11 +426,8 @@ def message_to_parent(
         carried = 1.0 / jnp.maximum(
             1.0 / conditional - layer.residual_variance, 1.0 / max_posterior_precision
         )
-        identity = jnp.eye(conditional.shape[0], dtype=s.dtype)
-        r = jnp.linalg.qr(
-            jnp.vstack([evidence_root / jnp.sqrt(carried), identity]), mode="r"
-        )
-        relative_variance = jnp.sum(solve_triangular(r, identity) ** 2, axis=1)
+        root, _ = posterior_factor(jnp.diag(1.0 / jnp.sqrt(carried)), evidence_root)
+        relative_variance = carried * jnp.sum(root**2, axis=1)
     layer = dataclasses.replace(
         layer,
         conditional_precision=jnp.clip(
